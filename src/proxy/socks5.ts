@@ -138,8 +138,11 @@ export class Socks5Server implements ProxyHandle {
         const length = (await readExact(socket, 1))[0];
         host = (await readExact(socket, length)).toString('utf8');
       } else if (addressType === 0x04) {
+        // 16 字节按每 2 字节一组转成 8 段十六进制，才是合法 IPv6 文本形式
         const ip = await readExact(socket, 16);
-        host = Array.from(ip).join(':');
+        const groups: string[] = [];
+        for (let i = 0; i < 16; i += 2) groups.push(ip.readUInt16BE(i).toString(16));
+        host = groups.join(':');
       } else {
         socket.end();
         return;

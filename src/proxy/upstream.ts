@@ -232,7 +232,8 @@ export function writeClientResponse(
   const safeHeaders = { ...headers };
   delete safeHeaders['transfer-encoding'];
   delete safeHeaders['connection'];
-  if (body.length || method === 'HEAD') safeHeaders['content-length'] = String(body.length);
+  // 统一写 content-length，避免空 body 响应依赖 connection close 语义
+  safeHeaders['content-length'] = String(body.length);
   res.writeHead(statusCode, safeHeaders);
   res.end(method === 'HEAD' || statusCode === 204 || statusCode === 304 ? undefined : body);
 }

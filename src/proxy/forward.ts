@@ -121,7 +121,7 @@ export class ForwardProxy implements ProxyHandle {
     const ctx = createRequestContext({
       method: req.method || 'GET',
       url: this.buildUrl(req, isHttps),
-      httpVersion: `1.${req.httpVersionMajor === 2 ? 1 : req.httpVersionMinor}`,
+      httpVersion: req.httpVersion,
       reqHeaders: req.headers,
       isHttps,
       remoteIp: req.socket.remoteAddress,

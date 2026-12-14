@@ -9,7 +9,10 @@ const watch = process.argv.includes('--watch');
 const production = process.argv.includes('--production');
 
 const alias = {
-  '@jproxy/core': path.resolve(ROOT, 'src/index.ts')
+  '@jproxy/core': path.resolve(ROOT, 'src/index.ts'),
+  '@jproxy/core/ui/console-app': path.resolve(ROOT, 'src/ui/console-app.ts'),
+  '@jproxy/core/ui/i18n': path.resolve(ROOT, 'src/ui/i18n.ts'),
+  '@jproxy/core/ui/styles': path.resolve(ROOT, 'src/ui/styles.ts')
 };
 
 const base = {

@@ -1,4 +1,9 @@
-import type { HostMessage, WebviewMessage } from '../protocol';
+import { mountConsole } from '@jproxy/core/ui/console-app';
+import { consoleStyles, editorStyles } from '@jproxy/core/ui/styles';
+import { getLocale, subscribeLocale, t } from '@jproxy/core/ui/i18n';
+import type { CaptureDetail, CaptureSummary, ConsoleTransport, OperatorRef, PluginInfo } from '@jproxy/core/ui/console-app';
+import type { RuleValidation } from '@jproxy/core';
+import type { HostMessage, HostRequest, WebviewMessage } from '../protocol';
 
 declare function acquireVsCodeApi(): {
   postMessage(message: WebviewMessage): void;
@@ -7,55 +12,119 @@ declare function acquireVsCodeApi(): {
 
 const api = acquireVsCodeApi();
 
-function el(id: string): HTMLElement {
-  const node = document.getElementById(id);
-  if (!node) throw new Error(`missing element #${id}`);
-  return node;
-}
+// ───── 复用控制台样式 ─────
+// 颜色由 jproxy 的 --jp-* 令牌控制（默认深色，可切换）；这里只把字体映射到 VSCode 设置。
+// 注意：本 style 必须在 consoleStyles 之后注入，否则会被 :root 里的默认字体覆盖。
+const style = document.createElement('style');
+style.textContent = `${consoleStyles}${editorStyles}`;
+document.head.appendChild(style);
+const themeStyle = document.createElement('style');
+themeStyle.textContent = `:root{--jp-ui:var(--vscode-font-family);--jp-mono:var(--vscode-editor-font-family)}`;
+document.head.appendChild(themeStyle);
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (char) =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] || char
-  );
-}
+// ───── 消息桥 transport ─────
+let nextId = 1;
+const pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
 
-function send(message: WebviewMessage): void {
-  api.postMessage(message);
-}
+type StripId<T> = T extends { id: number } ? Omit<T, 'id'> : never;
+type ArgsOf<M extends HostRequest['method']> = Extract<StripId<HostRequest>, { method: M }>;
+type ResultOf<M extends HostRequest['method']> = M extends 'getStatus'
+  ? Record<string, unknown>
+  : M extends 'getRules'
+    ? { raw: string; values: Record<string, string>; validation: RuleValidation }
+    : M extends 'saveRules'
+      ? { ok: boolean; validation: RuleValidation }
+      : M extends 'validateRules'
+        ? RuleValidation
+        : M extends 'testPattern'
+          ? { matched: boolean }
+          : M extends 'getOperators'
+            ? { builtin: OperatorRef[]; custom: string[] }
+            : M extends 'getPlugins'
+              ? PluginInfo[]
+              : M extends 'getCaptures'
+                ? { total: number; items: CaptureSummary[] }
+                : M extends 'getCapture'
+                  ? CaptureDetail
+                  : M extends 'exportHar'
+                    ? string
+                    : unknown;
 
-el('start').addEventListener('click', () => send({ type: 'start' }));
-el('stop').addEventListener('click', () => send({ type: 'stop' }));
-el('refresh').addEventListener('click', () => send({ type: 'refresh' }));
-el('clear').addEventListener('click', () => send({ type: 'clearCaptures' }));
-el('save').addEventListener('click', () => {
-  send({ type: 'saveRules', raw: (el('rules') as HTMLTextAreaElement).value });
-  el('saved').textContent = '已提交保存';
-});
-
-function showTab(name: 'rules' | 'captures'): void {
-  el('view-rules').classList.toggle('hidden', name !== 'rules');
-  el('view-captures').classList.toggle('hidden', name !== 'captures');
+function call<M extends HostRequest['method']>(request: ArgsOf<M>): Promise<ResultOf<M>> {
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve: (value) => resolve(value as ResultOf<M>), reject });
+    api.postMessage({ ...request, id } as HostRequest);
+  });
 }
-el('tab-rules').addEventListener('click', () => showTab('rules'));
-el('tab-captures').addEventListener('click', () => showTab('captures'));
 
 api.onDidReceiveMessage((message) => {
-  if (message.type === 'state') {
-    el('state').textContent = message.running
-      ? `jProxy 运行中 · 端口 ${message.port}`
-      : 'jProxy 未启动';
-    el('rules-path').textContent = message.rulesFile;
-    const area = el('rules') as HTMLTextAreaElement;
-    if (area.value !== message.rules && document.activeElement !== area) area.value = message.rules;
-  } else if (message.type === 'captures') {
-    el('rows').innerHTML = message.items
-      .map(
-        (item) =>
-          `<tr><td>${escapeHtml(item.method)}</td><td>${escapeHtml(item.url)}</td>` +
-          `<td>${escapeHtml(String(item.statusCode))}</td><td>${escapeHtml(String(item.timing?.duration ?? 0))}ms</td></tr>`
-      )
-      .join('');
-  } else if (message.type === 'notice') {
-    el('notice').textContent = message.message;
+  if (message.kind === 'push') return;
+  const entry = pending.get(message.id);
+  if (!entry) return;
+  pending.delete(message.id);
+  if (message.ok) entry.resolve(message.result);
+  else {
+    const error = new Error(message.error) as Error & { validation?: RuleValidation };
+    error.validation = message.validation;
+    entry.reject(error);
   }
 });
+
+const transport: ConsoleTransport = {
+  getStatus: () => call({ method: 'getStatus' }),
+  getRules: () => call({ method: 'getRules' }),
+  saveRules: (raw, values) => call({ method: 'saveRules', raw, values }),
+  validateRules: (raw) => call({ method: 'validateRules', raw }),
+  testPattern: (pattern, url) => call({ method: 'testPattern', pattern, url }),
+  getOperators: () => call({ method: 'getOperators' }),
+  getPlugins: () => call({ method: 'getPlugins' }),
+  getCaptures: (query) => call({ method: 'getCaptures', query }),
+  getCapture: (id) => call({ method: 'getCapture', id2: id }),
+  deleteCapture: async (id) => {
+    await call({ method: 'deleteCapture', id2: id });
+  },
+  clearCaptures: async () => {
+    await call({ method: 'clearCaptures' });
+  },
+  exportHar: async (query) => {
+    const text = await call({ method: 'exportHar', query });
+    return new Blob([text], { type: 'application/json' });
+  }
+};
+
+const root = document.getElementById('root')!;
+mountConsole(root, { transport, compact: true });
+
+// 界面语言变化时通知宿主，让状态栏与树视图同步切换文案
+const notifyLocale = () => api.postMessage({ kind: 'locale', locale: getLocale() });
+notifyLocale();
+subscribeLocale(notifyLocale);
+
+// 顶栏加"启动/停止"按钮（VSCode 内代理由扩展宿主管理）
+const topbar = root.querySelector('.topbar');
+if (topbar) {
+  const toggle = document.createElement('button');
+  toggle.className = 'btn primary';
+  let running = false;
+  const updateToggleLabel = () => {
+    toggle.textContent = running ? t('topbar.stopProxy') : t('topbar.startProxy');
+  };
+  const syncToggle = async () => {
+    const status = await call({ method: 'getStatus' });
+    running = !!status.port;
+    updateToggleLabel();
+  };
+  updateToggleLabel();
+  subscribeLocale(updateToggleLabel);
+  toggle.addEventListener('click', () => {
+    toggle.disabled = true;
+    call({ method: 'getStatus' })
+      .then((status) => call({ method: status.port ? 'stopProxy' : 'startProxy' }))
+      .then(syncToggle)
+      .catch(() => undefined)
+      .finally(() => (toggle.disabled = false));
+  });
+  topbar.insertBefore(toggle, topbar.querySelector('.pill'));
+  void syncToggle();
+}

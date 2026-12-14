@@ -53,7 +53,7 @@ export class RuleEngine {
   }
 
   setRules(raw: string, values?: Record<string, string>): void {
-    const parsed = parseRules(raw);
+    const parsed = parseRules(raw, 'default', new Set(this.operators.keys()));
     this.ruleSet = {
       ...parsed,
       values: values ? { ...parsed.values, ...values } : parsed.values

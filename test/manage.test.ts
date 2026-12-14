@@ -1,0 +1,259 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { CaptureStore, ManageServer, RuleEngine, toHar, validateRules, testPattern, extractValueRefs } from '../src/index';
+import type { RequestContext } from '../src/types';
+
+function fakeCapture(id: string, overrides: Partial<RequestContext> = {}): RequestContext {
+  return {
+    id,
+    startedAt: 1700000000000,
+    endedAt: 1700000000012,
+    method: 'GET',
+    url: 'https://example.com/api/users?id=1',
+    host: 'example.com',
+    path: '/api/users',
+    isHttps: true,
+    isWebSocket: false,
+    httpVersion: '1.1',
+    statusCode: 404,
+    statusMessage: 'Not Found',
+    remoteIp: '93.184.216.34',
+    timing: { dns: 1, connect: 2, firstByte: 3, duration: 12 },
+    reqHeaders: { host: 'example.com' },
+    resHeaders: { 'content-type': 'application/json' },
+    reqBody: Buffer.from(''),
+    resBody: Buffer.from('{"ok":false}'),
+    matchedRules: [
+      {
+        id: 'r1',
+        line: 1,
+        raw: 'example.com/api/*  statusCode://404',
+        pattern: 'example.com/api/*',
+        operators: [{ name: 'statusCode', value: '404', raw: 'statusCode://404' }]
+      }
+    ],
+    ...overrides
+  } as RequestContext;
+}
+
+describe('validateRules', () => {
+  it('合法规则返回 ok 且无问题', () => {
+    const result = validateRules('example.com/x  statusCode://201\n```mock\nhello\n```');
+    expect(result.ok).toBe(true);
+    expect(result.issues).toEqual([]);
+    expect(result.ruleCount).toBe(1);
+    expect(result.valueNames).toEqual(['mock']);
+  });
+
+  it('报告未知操作符、缺少操作符、非法正则、未闭合值块', () => {
+    const raw = [
+      'a.com  nope://1', // 未知操作符
+      'b.com', // 只有模式
+      '/[/  log://x', // 非法正则
+      'c.com  resBody://{missing}', // 未定义值块
+      '```open', // 未闭合
+      'value'
+    ].join('\n');
+    const result = validateRules(raw);
+    expect(result.ok).toBe(false);
+    const messages = result.issues.map((issue) => issue.message).join('\n');
+    expect(messages).toContain('未知操作符「nope」');
+    expect(messages).toContain('没有操作符');
+    expect(messages).toContain('正则无效');
+    expect(messages).toContain('「missing」未定义');
+    expect(messages).toContain('没有闭合');
+    expect(result.issues.map((i) => i.line)).toEqual(expect.arrayContaining([1, 3]));
+    // 未定义值块是 warning，不影响 ok 以外的错误计数
+    expect(result.issues.find((i) => i.message.includes('missing'))?.severity).toBe('warning');
+  });
+
+  it('接受自定义操作符列表', () => {
+    expect(validateRules('a.com  mine://1').ok).toBe(false);
+    expect(validateRules('a.com  mine://1', ['mine']).ok).toBe(true);
+  });
+
+  it('重复值块给出警告，禁用行不校验操作符缺失', () => {
+    const result = validateRules('```a\n1\n```\n```a\n2\n```\n!x.com');
+    expect(result.ok).toBe(true);
+    expect(result.issues).toHaveLength(1);
+    expect(result.issues[0].message).toContain('重复定义');
+  });
+
+  it('extractValueRefs 排除 {{ }} 转义，且不把 JSON 对象当引用', () => {
+    expect(extractValueRefs('{a} {{b}} {c}')).toEqual(['a', 'c']);
+    expect(extractValueRefs('{"x-mock":"true"}')).toEqual([]);
+    expect(extractValueRefs('{"a":1} {mock}')).toEqual(['mock']);
+  });
+
+  it('testPattern 支持通配 / 正则 / 路径 / 全部', () => {
+    expect(testPattern('*.example.com/api/*', 'https://a.example.com/api/v1')).toBe(true);
+    expect(testPattern('*.example.com/api/*', 'https://a.example.com/other')).toBe(false);
+    expect(testPattern('/\\/api\\/v\\d+/', 'https://x.com/api/v2')).toBe(true);
+    expect(testPattern('/api/*', 'https://x.com/api/v2')).toBe(true);
+    expect(testPattern('*', 'https://anything')).toBe(true);
+  });
+});
+
+describe('toHar', () => {
+  it('生成 HAR 1.2 结构', () => {
+    const har = JSON.parse(toHar([fakeCapture('c1')]));
+    expect(har.log.version).toBe('1.2');
+    expect(har.log.entries).toHaveLength(1);
+    expect(har.log.entries[0].request.method).toBe('GET');
+    expect(har.log.entries[0].request.url).toBe('https://example.com/api/users?id=1');
+    expect(har.log.entries[0].response.status).toBe(404);
+  });
+});
+
+describe('ManageServer', () => {
+  let server: ManageServer;
+  let base: string;
+  const engine = new RuleEngine({ raw: 'example.com/api/*  statusCode://404', values: {} });
+  const captures = new CaptureStore();
+  const saved: Array<{ raw: string; values: Record<string, string> }> = [];
+
+  beforeAll(async () => {
+    captures.push(fakeCapture('cap-1'));
+    captures.push(fakeCapture('cap-2', { url: 'http://other.com/', host: 'other.com', statusCode: 200, isHttps: false }));
+    server = await new ManageServer({
+      port: 0,
+      engine,
+      captures,
+      onRulesChanged: (raw, values) => {
+        saved.push({ raw, values });
+      },
+      getStatus: () => ({ port: 8899, managePort: 8900, pid: 1, rulesFile: '/tmp/rules.txt' })
+    }).listen();
+    base = `http://127.0.0.1:${server.listeningPort}`;
+  });
+
+  afterAll(async () => {
+    await server.close();
+  });
+
+  const json = (url: string, init?: RequestInit) => fetch(base + url, init).then((res) => res.json());
+
+  it('GET / 返回内联 bundle 的单文件控制台', async () => {
+    const html = await (await fetch(base + '/')).text();
+    expect(html.startsWith('<!doctype html>')).toBe(true);
+    expect(html).toContain('<div id="root"></div><script>');
+    expect(html).toContain('jProxy');
+  });
+
+  it('GET /api/status 汇总状态', async () => {
+    const status = await json('/api/status');
+    expect(status).toMatchObject({ port: 8899, managePort: 8900, rules: 1, captures: 2, rulesFile: '/tmp/rules.txt' });
+  });
+
+  it('GET /api/rules 带校验结果；PUT 非法规则返回 422 且不生效', async () => {
+    const before = await json('/api/rules');
+    expect(before.raw).toBe('example.com/api/*  statusCode://404');
+    expect(before.validation.ok).toBe(true);
+
+    const bad = await fetch(base + '/api/rules', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ raw: 'a.com  nope://1', values: {} })
+    });
+    expect(bad.status).toBe(422);
+    expect((await bad.json()).validation.ok).toBe(false);
+    expect(engine.getRuleSet().raw).toBe('example.com/api/*  statusCode://404');
+    expect(saved).toHaveLength(0);
+  });
+
+  it('PUT 合法规则生效并回调 onRulesChanged', async () => {
+    const ok = await fetch(base + '/api/rules', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ raw: 'example.com/x  statusCode://201', values: { a: 'b' } })
+    });
+    expect(ok.status).toBe(200);
+    expect((await ok.json()).ok).toBe(true);
+    expect(engine.getRuleSet().rules).toHaveLength(1);
+    expect(engine.getRuleSet().values.a).toBe('b');
+    expect(saved).toEqual([{ raw: 'example.com/x  statusCode://201', values: { a: 'b' } }]);
+  });
+
+  it('POST /api/rules/validate 与 /api/rules/test', async () => {
+    const invalid = await json('/api/rules/validate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ raw: 'a.com  nope://1' })
+    });
+    expect(invalid.ok).toBe(false);
+
+    const hit = await json('/api/rules/test', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pattern: 'example.com/x', url: 'https://example.com/x?y=1' })
+    });
+    expect(hit.matched).toBe(true);
+  });
+
+  it('GET /api/operators 与 /api/plugins', async () => {
+    const ops = await json('/api/operators');
+    expect(ops.builtin.length).toBeGreaterThanOrEqual(19);
+    expect(Array.isArray(ops.custom)).toBe(true);
+    expect(Array.isArray(await json('/api/plugins'))).toBe(true);
+  });
+
+  it('GET /api/captures 返回轻量摘要并支持过滤', async () => {
+    const all = await json('/api/captures');
+    expect(all.total).toBe(2);
+    expect(all.items[0]).not.toHaveProperty('reqBody');
+    expect(all.items[0].matchedRules[0]).toBe('example.com/api/*  statusCode://404');
+    const filtered = await json('/api/captures?q=other.com');
+    expect(filtered.total).toBe(2);
+    expect(filtered.items).toHaveLength(1);
+    expect(filtered.items[0].host).toBe('other.com');
+  });
+
+  it('GET /api/captures/:id 详情、404、删除', async () => {
+    const detail = await json('/api/captures/cap-1');
+    expect(detail.statusCode).toBe(404);
+    expect(detail.resBody).toBe('{"ok":false}');
+    expect(detail.matchedRules[0].operators).toEqual(['statusCode']);
+
+    expect((await fetch(base + '/api/captures/nope')).status).toBe(404);
+
+    const removed = await json('/api/captures/cap-2', { method: 'DELETE' });
+    expect(removed.ok).toBe(true);
+    expect(captures.size).toBe(1);
+  });
+
+  it('GET /api/export 下载 HAR', async () => {
+    const res = await fetch(base + '/api/export');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-disposition')).toContain('.har');
+    const har = await res.json();
+    expect(har.log.version).toBe('1.2');
+    expect(har.log.entries).toHaveLength(1);
+  });
+
+  it('POST /api/system-proxy 未提供 action 时返回 501', async () => {
+    const res = await fetch(base + '/api/system-proxy', { method: 'POST', body: JSON.stringify({ address: '127.0.0.1:8899' }) });
+    expect(res.status).toBe(501);
+  });
+
+  it('未知路径返回 404', async () => {
+    expect((await fetch(base + '/api/unknown')).status).toBe(404);
+  });
+});
+
+describe('CaptureStore', () => {
+  it('按容量淘汰并保持索引一致', () => {
+    const store = new CaptureStore(2);
+    store.push(fakeCapture('a'));
+    store.push(fakeCapture('b'));
+    store.push(fakeCapture('c'));
+    expect(store.size).toBe(2);
+    expect(store.get('a')).toBeUndefined();
+    expect(store.get('c')).toBeDefined();
+    expect(store.remove('b')).toBe(true);
+    expect(store.remove('b')).toBe(false);
+    expect(store.size).toBe(1);
+    store.clear();
+    expect(store.size).toBe(0);
+  });
+});

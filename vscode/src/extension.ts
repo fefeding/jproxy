@@ -8,16 +8,28 @@ import {
   CertificateManager,
   ForwardProxy,
   defaultCADir,
-  ensureCA
+  ensureCA,
+  defaultRulesComment,
+  captureToSummary,
+  getOperatorReference,
+  getPlugins,
+  toHar,
+  validateRules,
+  testPattern
 } from '@jproxy/core';
+import { getLocale, setLocale, t } from '@jproxy/core/ui/i18n';
 import type { RequestContext } from '@jproxy/core';
-import type { HostMessage, WebviewMessage } from './protocol';
+import type { HostMessage, HostRequest, WebviewMessage } from './protocol';
+import type { RuleValidation } from '@jproxy/core';
 
 const VIEW_TYPE = 'jproxy.dashboard';
 const captures = new CaptureStore();
 let proxy: ForwardProxy | undefined;
 let panel: vscode.WebviewPanel | undefined;
 let treeProvider: CaptureTreeProvider | undefined;
+
+// 宿主侧文案默认跟随 VSCode 显示语言；Webview 内切换语言后会同步覆盖这里。
+setLocale((vscode.env.language || '').toLowerCase().startsWith('en') ? 'en-US' : 'zh-CN');
 
 function getNonce(): string {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -39,8 +51,23 @@ async function readRules(): Promise<string> {
   try {
     return await fsp.readFile(rulesFile(), 'utf8');
   } catch {
-    return '# jProxy 规则\n# 示例：example.com  resHeaders://{"x-from":"jproxy"}\n';
+    return defaultRulesComment(getLocale());
   }
+}
+
+/** 当前生效的规则（代理未启动时读文件） */
+async function currentRules(): Promise<{ raw: string; values: Record<string, string> }> {
+  if (proxy) {
+    const set = proxy.engine.getRuleSet();
+    return { raw: set.raw, values: set.values };
+  }
+  return { raw: await readRules(), values: {} };
+}
+
+function extraOperators(): string[] {
+  if (!proxy) return [];
+  const builtin = new Set(getOperatorReference().map((ref) => ref.name));
+  return proxy.engine.operatorNames().filter((name) => !builtin.has(name));
 }
 
 interface CaptureItem {
@@ -58,8 +85,9 @@ class CaptureTreeProvider implements vscode.TreeDataProvider<CaptureItem> {
   getTreeItem(element: CaptureItem): vscode.TreeItem {
     const item = new vscode.TreeItem(`${element.ctx.method} ${element.ctx.url}`, vscode.TreeItemCollapsibleState.None);
     item.description = String(element.ctx.statusCode);
-    item.tooltip = `${element.ctx.method} ${element.ctx.url}\n命中规则：${element.ctx.matchedRules.map((r) => r.raw).join(', ') || '无'}`;
-    item.command = { command: 'jproxy.showDashboard', title: '打开面板' };
+    const matched = element.ctx.matchedRules.map((r) => r.raw).join(', ') || t('vscode.none');
+    item.tooltip = `${element.ctx.method} ${element.ctx.url}\n${t('vscode.matchedRules', { rules: matched })}`;
+    item.command = { command: 'jproxy.showDashboard', title: t('vscode.openPanel') };
     return item;
   }
 
@@ -73,23 +101,23 @@ function post(message: HostMessage): void {
 }
 
 function postCaptures(): void {
-  post({ type: 'captures', items: captures.listJson(100) });
+  post({ kind: 'push', type: 'captures', items: captures.list(200).map(captureToSummary) });
 }
 
-async function postState(): Promise<void> {
-  post({
-    type: 'state',
-    running: !!proxy,
+function statusPayload(): Record<string, unknown> {
+  return {
     port: proxy?.listeningPort || 0,
+    managePort: 0,
     rulesFile: rulesFile(),
-    rules: await readRules()
-  });
-  postCaptures();
+    rules: proxy ? proxy.engine.getRuleSet().rules.length : 0,
+    captures: captures.size,
+    pid: process.pid
+  };
 }
 
 function syncStatusBar(bar: vscode.StatusBarItem): void {
-  bar.text = proxy ? `$(radio-tower) jProxy :${proxy.listeningPort}` : '$(radio-tower) jProxy stopped';
-  bar.tooltip = proxy ? 'jProxy 正在运行（点击打开面板）' : 'jProxy 未运行（点击打开面板）';
+  bar.text = proxy ? t('vscode.statusRunning', { port: proxy.listeningPort }) : t('vscode.statusStopped');
+  bar.tooltip = proxy ? t('vscode.runningTooltip') : t('vscode.stoppedTooltip');
 }
 
 async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
@@ -107,15 +135,15 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
         treeProvider?.refresh();
         if (panel) postCaptures();
       },
-      onLog: (message) => post({ type: 'notice', message })
+      onLog: (message) => post({ kind: 'push', type: 'notice', message })
     });
     await proxy.listen();
   } catch (err) {
     proxy = undefined;
-    void vscode.window.showErrorMessage(`jProxy 启动失败：${(err as Error).message}`);
+    void vscode.window.showErrorMessage(t('vscode.startFailed', { message: (err as Error).message }));
   }
   if (bar) syncStatusBar(bar);
-  await postState();
+  postCaptures();
 }
 
 async function stopProxy(bar?: vscode.StatusBarItem): Promise<void> {
@@ -124,28 +152,126 @@ async function stopProxy(bar?: vscode.StatusBarItem): Promise<void> {
   proxy = undefined;
   await current.close();
   if (bar) syncStatusBar(bar);
-  await postState();
+  postCaptures();
+}
+
+function pluginPayload() {
+  return getPlugins().map((plugin) => ({
+    name: plugin.name,
+    version: plugin.version,
+    ui: plugin.ui,
+    operators: (plugin.operators || []).map((operator) => operator.name),
+    scripts: Object.keys(plugin.scripts || {})
+  }));
+}
+
+/** 宿主端请求分发：直接操作 engine / captures，不走 HTTP */
+async function handleRequest(request: HostRequest): Promise<unknown> {
+  switch (request.method) {
+    case 'getStatus':
+      return statusPayload();
+    case 'getRules': {
+      const { raw, values } = await currentRules();
+      return { raw, values, validation: validateRules(raw, extraOperators()) };
+    }
+    case 'saveRules': {
+      const validation = validateRules(request.raw, extraOperators());
+      if (!validation.ok) {
+        const error = new Error(t('vscode.rulesNotSaved')) as Error & { validation?: typeof validation };
+        error.validation = validation;
+        throw error;
+      }
+      const file = rulesFile();
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, request.raw, 'utf8');
+      proxy?.engine.setRules(request.raw, request.values);
+      return { ok: true, validation };
+    }
+    case 'validateRules':
+      return validateRules(request.raw, extraOperators());
+    case 'testPattern': {
+      let matched = false;
+      try {
+        matched = testPattern(request.pattern, request.url);
+      } catch {
+        matched = false;
+      }
+      return { matched };
+    }
+    case 'getOperators':
+      return { builtin: getOperatorReference(), custom: extraOperators() };
+    case 'getPlugins':
+      return pluginPayload();
+    case 'getCaptures': {
+      const items = captures.filter(request.query, 200).map(captureToSummary);
+      return { total: captures.size, items };
+    }
+    case 'getCapture': {
+      const ctx = captures.get(request.id2);
+      if (!ctx) throw new Error('capture not found');
+      const { values } = await currentRules();
+      return {
+        id: ctx.id,
+        startedAt: ctx.startedAt,
+        method: ctx.method,
+        url: ctx.url,
+        httpVersion: ctx.httpVersion,
+        statusCode: ctx.statusCode,
+        statusMessage: ctx.statusMessage,
+        remoteIp: ctx.remoteIp,
+        timing: ctx.timing,
+        error: ctx.error,
+        reqHeaders: ctx.reqHeaders,
+        resHeaders: ctx.resHeaders,
+        reqBody: ctx.reqBody ? ctx.reqBody.subarray(0, 256 * 1024).toString('utf8') : '',
+        resBody: ctx.resBody ? ctx.resBody.subarray(0, 256 * 1024).toString('utf8') : '',
+        reqBodySize: ctx.reqBody?.length ?? 0,
+        resBodySize: ctx.resBody?.length ?? 0,
+        matchedRules: ctx.matchedRules.map((rule) => ({
+          id: rule.id,
+          line: rule.line,
+          raw: rule.raw,
+          pattern: rule.pattern,
+          operators: rule.operators.map((op) => op.name),
+          valueRefs: Object.keys(values).filter((name) => rule.operators.some((op) => op.value.includes(`{${name}}`)))
+        }))
+      };
+    }
+    case 'deleteCapture':
+      captures.remove(request.id2);
+      treeProvider?.refresh();
+      postCaptures();
+      return { ok: true };
+    case 'clearCaptures':
+      captures.clear();
+      treeProvider?.refresh();
+      postCaptures();
+      return { ok: true };
+    case 'exportHar':
+      return toHar(captures.filter(request.query, 500));
+    case 'startProxy':
+      await startProxy(statusBar);
+      return statusPayload();
+    case 'stopProxy':
+      await stopProxy(statusBar);
+      return statusPayload();
+    default:
+      throw new Error(`unknown method: ${(request as { method: string }).method}`);
+  }
 }
 
 function dashboardHtml(bundle: string): string {
   const nonce = getNonce();
   const safeBundle = bundle.replace(/<\/script/gi, '<\\/script');
+  // 首屏同步主题与语言，避免 bundle 执行前闪一下；默认跟随系统
+  const bootstrap = `(function(){try{var r=document.documentElement;var m=localStorage.getItem('jproxy-theme');if(m!=='light'&&m!=='dark'&&m!=='auto')m='auto';var dark=m==='dark'||(m==='auto'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);r.setAttribute('data-theme',dark?'dark':'light');r.style.colorScheme=dark?'dark':'light';var l=localStorage.getItem('jproxy-locale');if(!l){l=(navigator.language||'').toLowerCase().indexOf('zh')===0?'zh-CN':(navigator.language||'').toLowerCase().indexOf('en')===0?'en-US':'zh-CN';}else if(l!=='zh-CN'&&l!=='en-US'){l='zh-CN';}r.lang=l;}catch(e){}})();`;
   return `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>jProxy Dashboard</title>
-<style>
-body{font:13px/1.5 var(--vscode-font-family);color:var(--vscode-foreground);padding:12px}
-button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:none;padding:5px 12px;cursor:pointer;margin-right:6px}
-textarea{width:100%;min-height:300px;box-sizing:border-box;background:var(--vscode-editor-background);color:var(--vscode-editor-foreground);border:1px solid var(--vscode-panel-border);font:12px/1.5 var(--vscode-editor-font-family)}
-table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid var(--vscode-panel-border);padding:4px;text-align:left}
-.hidden{display:none}.muted{opacity:.7}.bar{display:flex;align-items:center;gap:8px;margin-bottom:10px}
-</style></head><body>
-<div class="bar"><b id="state">jProxy</b><button id="start">启动</button><button id="stop">停止</button><button id="refresh">刷新抓包</button><button id="clear">清空</button></div>
-<div id="notice" class="muted"></div>
-<div class="bar"><button id="tab-rules">规则</button><button id="tab-captures">抓包</button></div>
-<section id="view-rules"><p class="muted" id="rules-path"></p><textarea id="rules"></textarea><p><button id="save">保存规则</button><span id="saved"></span></p></section>
-<section id="view-captures" class="hidden"><table><thead><tr><th>方法</th><th>URL</th><th>状态</th><th>耗时</th></tr></thead><tbody id="rows"></tbody></table></section>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>jProxy</title>
+<script nonce="${nonce}">${bootstrap}</script>
+</head><body>
+<div id="root"></div>
 <script nonce="${nonce}">${safeBundle}</script></body></html>`;
 }
 
@@ -155,53 +281,41 @@ function showDashboard(context: vscode.ExtensionContext): void {
   try {
     bundle = fs.readFileSync(bundlePath, 'utf8');
   } catch {
-    void vscode.window.showErrorMessage('jProxy webview bundle 缺失，请先运行 npm run compile');
+    void vscode.window.showErrorMessage(t('vscode.bundleMissing'));
     return;
   }
   if (panel) {
     panel.reveal();
-    void postState();
+    postCaptures();
     return;
   }
-  panel = vscode.window.createWebviewPanel(VIEW_TYPE, 'jProxy Dashboard', vscode.ViewColumn.Active, {
+  panel = vscode.window.createWebviewPanel(VIEW_TYPE, 'jProxy', vscode.ViewColumn.Active, {
     enableScripts: true,
+    retainContextWhenHidden: true,
     localResourceRoots: []
   });
   panel.webview.html = dashboardHtml(bundle);
   panel.webview.onDidReceiveMessage((message: WebviewMessage) => {
     void (async () => {
-      switch (message.type) {
-        case 'saveRules': {
-          const file = rulesFile();
-          await fsp.mkdir(path.dirname(file), { recursive: true });
-          await fsp.writeFile(file, message.raw, 'utf8');
-          proxy?.engine.setRules(message.raw);
-          post({ type: 'notice', message: `规则已保存：${file}` });
-          break;
-        }
-        case 'start':
-          await startProxy(statusBar);
-          break;
-        case 'stop':
-          await stopProxy(statusBar);
-          break;
-        case 'clearCaptures':
-          captures.clear();
-          treeProvider?.refresh();
-          postCaptures();
-          break;
-        case 'refresh':
-          await postState();
-          break;
-        default:
-          break;
+      if ('kind' in message) {
+        setLocale(message.locale);
+        syncStatusBar(statusBar);
+        treeProvider?.refresh();
+        return;
+      }
+      try {
+        const result = await handleRequest(message);
+        post({ kind: 'response', id: message.id, ok: true, result });
+      } catch (err) {
+        const error = err as Error & { validation?: RuleValidation };
+        post({ kind: 'response', id: message.id, ok: false, error: error.message, validation: error.validation });
       }
     })();
   });
   panel.onDidDispose(() => {
     panel = undefined;
   });
-  void postState();
+  postCaptures();
 }
 
 let statusBar: vscode.StatusBarItem;

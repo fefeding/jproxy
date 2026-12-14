@@ -197,9 +197,12 @@ export function createBuiltinOperators(): Operator[] {
       const match = /^(\d{3})\s+(.*)$/.exec(resolved);
       const status = match ? Number(match[1]) : 302;
       const location = match ? match[2] : resolved;
+      if (status < 300 || status > 399) {
+        return api.log(`redirect status must be 3xx, got ${status}`);
+      }
       api.ctx.shortCircuit = {
         statusCode: status,
-        headers: { location, 'content-type': 'text/plain; charset=utf-8' },
+        headers: { location, 'content-type': 'text/plain; charset=utf-8', 'content-length': '0' },
         body: Buffer.from('')
       };
     }

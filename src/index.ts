@@ -21,8 +21,9 @@ export {
   isProcessAlive
 } from './core/config';
 export type { JProxyConfig, StoredRules } from './core/config';
-export { CaptureStore, captureToJson } from './core/capture-store';
-export type { CaptureJson } from './core/capture-store';
+export { CaptureStore, captureToJson, captureToSummary } from './core/capture-store';
+export type { CaptureJson, CaptureSummary } from './core/capture-store';
+export { toHar, toHarEntry } from './core/har';
 
 export {
   RuleEngine,
@@ -35,9 +36,15 @@ export {
   wildcardToRegExp,
   createBuiltinOperators,
   parseReplaceExpression,
-  registerScriptHandler
+  registerScriptHandler,
+  validateRules,
+  extractValueRefs,
+  testPattern,
+  getOperatorReference,
+  describeOperator,
+  defaultRulesComment
 } from './rules';
-export type { RuleEngineOptions } from './rules';
+export type { RuleEngineOptions, RuleIssue, RuleValidation, OperatorReference } from './rules';
 
 export { registerPlugin, unregisterPlugin, getPlugins, getPlugin, applyPlugins } from './plugin';
 

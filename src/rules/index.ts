@@ -8,3 +8,7 @@ export {
   registerScriptHandler,
   getScriptHandler
 } from './operators';
+export { validateRules, extractValueRefs, testPattern } from './validate';
+export type { RuleIssue, RuleValidation, IssueSeverity } from './validate';
+export { getOperatorReference, describeOperator, defaultRulesComment } from './reference';
+export type { OperatorReference } from './reference';

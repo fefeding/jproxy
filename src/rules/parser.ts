@@ -13,11 +13,17 @@ export function wildcardToRegExp(input: string, anchored = true): RegExp {
   return new RegExp(`${anchored ? '^' : ''}${escaped}${anchored ? '$' : ''}`);
 }
 
-/** 解析一行里的所有 operator://value，value 截止到下一个 operator 开头 */
-export function parseOperators(rest: string): RuleOperatorEntry[] {
+/**
+ * 解析一行里的所有 operator://value，value 截止到下一个 operator 开头。
+ * `known` 传入已注册的操作符名集合时，值内部的 `xxx://`（如 redirect 的目标 URL、
+ * proxy 的上游地址）只有 name 在集合中才会被视为下一个操作符，否则保留在值里。
+ */
+export function parseOperators(rest: string, known?: ReadonlySet<string>): RuleOperatorEntry[] {
   const out: RuleOperatorEntry[] = [];
-  const operatorRe = /(?:^|\s)([A-Za-z][\w-]*):\/\//g;
-  const matches = Array.from(rest.matchAll(operatorRe));
+  const matches = Array.from(rest.matchAll(/(?:^|\s)([A-Za-z][\w-]*):\/\//g)).filter((match, index) => {
+    // 不提供 known 时保持原行为；提供时首个操作符总是接受，后续的必须是已知操作符名
+    return !known || index === 0 || known.has(match[1]);
+  });
   for (let i = 0; i < matches.length; i++) {
     const match = matches[i];
     const name = match[1];
@@ -64,7 +70,7 @@ export function compilePattern(pattern: string): Pick<ProxyRule, 'patternType' |
  * world
  * ```
  */
-export function parseRules(raw: string, source = 'default'): RuleSet {
+export function parseRules(raw: string, source = 'default', known?: ReadonlySet<string>): RuleSet {
   const lines = raw.split(/\r?\n/);
   const rules: ProxyRule[] = [];
   const values: Record<string, string> = {};
@@ -115,7 +121,7 @@ export function parseRules(raw: string, source = 'default'): RuleSet {
     const split = body.search(/\s/);
     const pattern = split === -1 ? body : body.slice(0, split);
     const rest = split === -1 ? '' : body.slice(split).trim();
-    const operators = parseOperators(rest);
+    const operators = parseOperators(rest, known);
     const compiled = compilePattern(pattern);
 
     rules.push({

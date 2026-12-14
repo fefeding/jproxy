@@ -1,24 +1,81 @@
-import type { CaptureJson } from '@jproxy/core';
+import type { CaptureSummary, RuleValidation } from '@jproxy/core';
 
-/** 扩展宿主 → Webview */
-export type HostMessage =
-  | {
-      type: 'state';
-      running: boolean;
-      port: number;
-      rulesFile: string;
-      rules: string;
-    }
-  | { type: 'captures'; items: CaptureJson[] }
-  | { type: 'notice'; message: string };
+/**
+ * VSCode 面板通信协议（请求/响应 + 推送）。
+ * Webview 端的 ConsoleTransport 把每个方法调用变成一条 request，宿主处理后回 response。
+ */
 
-/** Webview → 扩展宿主 */
-export type WebviewMessage =
-  | { type: 'saveRules'; raw: string }
-  | { type: 'start' }
-  | { type: 'stop' }
-  | { type: 'clearCaptures' }
-  | { type: 'refresh' };
+export type HostRequest =
+  | { id: number; method: 'getStatus' }
+  | { id: number; method: 'getRules' }
+  | { id: number; method: 'saveRules'; raw: string; values: Record<string, string> }
+  | { id: number; method: 'validateRules'; raw: string }
+  | { id: number; method: 'testPattern'; pattern: string; url: string }
+  | { id: number; method: 'getOperators' }
+  | { id: number; method: 'getPlugins' }
+  | { id: number; method: 'getCaptures'; query: string }
+  | { id: number; method: 'getCapture'; id2: string }
+  | { id: number; method: 'deleteCapture'; id2: string }
+  | { id: number; method: 'clearCaptures' }
+  | { id: number; method: 'exportHar'; query: string }
+  | { id: number; method: 'startProxy' }
+  | { id: number; method: 'stopProxy' };
+
+/** Webview → 宿主：界面语言变化通知（宿主状态栏/树视图跟随） */
+export type WebviewLocale = { kind: 'locale'; locale: 'zh-CN' | 'en-US' };
+
+/** 宿主 → Webview：响应或推送。响应带 `kind: 'response'`，便于与推送区分 */
+export type HostResponse =
+  | { kind: 'response'; id: number; ok: true; result: unknown }
+  | { kind: 'response'; id: number; ok: false; error: string; validation?: RuleValidation };
+
+/** 宿主 → Webview 推送 */
+export type HostPush =
+  | { kind: 'push'; type: 'notice'; message: string }
+  | { kind: 'push'; type: 'captures'; items: CaptureSummary[] };
+
+/** Webview → 宿主 */
+export type WebviewMessage = HostRequest | WebviewLocale;
+
+/** 宿主 → Webview */
+export type HostMessage = HostResponse | HostPush;
+
+/** 无参数方法名 */
+export type SimpleMethod = 'getStatus' | 'getRules' | 'getOperators' | 'getPlugins' | 'clearCaptures' | 'startProxy' | 'stopProxy';
+
+export interface HostStatus {
+  running: boolean;
+  port: number;
+  managePort: number;
+  rulesFile: string;
+  rules: number;
+  captures: number;
+  pid: number;
+}
+
+export interface HostRulesPayload {
+  raw: string;
+  values: Record<string, string>;
+  validation: RuleValidation;
+}
+
+export interface HostCapturesPayload {
+  total: number;
+  items: CaptureSummary[];
+}
+
+export interface HostOperatorsPayload {
+  builtin: Array<{ name: string; description: string; syntax: string; example: string; phase: string }>;
+  custom: string[];
+}
+
+export type HostPluginsPayload = Array<{
+  name: string;
+  version?: string;
+  operators: string[];
+  scripts: string[];
+  ui?: { label?: string; title?: string };
+}>;
 
 declare global {
   function acquireVsCodeApi(): {

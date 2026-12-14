@@ -1,0 +1,448 @@
+/**
+ * 轻量国际化（框架无关，console 与 VSCode webview 共用）。
+ * 设计参考 template/web 的 vue-i18n 方案：命名空间语言包 + localStorage 持久化 +
+ * <html lang> 同步 + 语言 key 一致性。这里用纯 TS 实现，避免给核心库引入 Vue 依赖。
+ * @module ui/i18n
+ */
+
+export const SUPPORTED_LOCALES = ['zh-CN', 'en-US'] as const;
+export type LocaleCode = (typeof SUPPORTED_LOCALES)[number];
+
+export const LOCALE_LABELS: Record<LocaleCode, string> = {
+  'zh-CN': '中文',
+  'en-US': 'English'
+};
+
+export const LOCALE_STORAGE_KEY = 'jproxy-locale';
+
+const zhCN = {
+  common: {
+    language: '语言',
+    theme: '主题',
+    light: '浅色',
+    dark: '深色',
+    system: '系统',
+    followSystem: '跟随系统',
+    copy: '复制',
+    copied: '已复制',
+    none: '（无内容）',
+    chars: '{{n}} 字符'
+  },
+  nav: { overview: '概览', rules: '规则', captures: '抓包', plugins: '插件', docs: '文档' },
+  topbar: {
+    proxy: '代理',
+    proxyOn: '代理 :{{port}}',
+    proxyOff: '代理未运行',
+    captures: '抓包 {{n}}',
+    disconnected: '无法连接',
+    startProxy: '启动代理',
+    stopProxy: '停止代理'
+  },
+  sidebar: { rulesFile: '规则文件', save: '保存', comment: '注释' },
+  overview: {
+    title: '概览',
+    subtitle: '运行状态与快速上手',
+    quickStart: '快速上手',
+    quickStartCode: '# 1. 信任根证书（HTTPS 抓包）\njproxy ca\n\n# 2. 启动代理\njproxy start\n\n# 3. 设置系统代理（或在浏览器/系统中手动配置 127.0.0.1:8899）\njproxy proxy 127.0.0.1:8899',
+    syntax: '规则语法',
+    syntaxCode: '# 匹配模式  操作符://值  操作符://值\napi.example.com/v1/*  resHeaders://{"x-mock":"true"}  resBody://{mockJson}\n\n```mockJson\n{"ok":true,"from":"jproxy"}\n```',
+    priority: '匹配优先级：<code>exact &gt; wildcard &gt; regexp &gt; path &gt; all</code>。操作符说明见「规则」页右侧速查。',
+    stats: { port: '代理端口', managePort: '控制台端口', rules: '已加载规则', captures: '抓包记录', pid: '进程 PID' }
+  },
+  rules: {
+    title: '规则',
+    subtitle: '编辑后自动校验；保存立即生效',
+    save: '保存规则',
+    reload: '重新加载',
+    autocomplete: '自动补全：',
+    confirm: '确认',
+    saveHint: '保存：',
+    tabIssues: '问题',
+    tabOps: '操作符',
+    tabValues: 'Values',
+    noIssues: '没有发现问题，规则看起来很好 ✓',
+    issueLine: '第 {{line}} 行',
+    error: '错误',
+    warning: '警告',
+    reqPhase: '请求阶段',
+    resPhase: '响应阶段',
+    copyExample: '点击复制示例',
+    copied: '已复制：{{example}}',
+    valuesHint: '值块也可以直接写在规则文件末尾（```name … ```）。这里的键值会与文件中的值块合并，文件优先。',
+    errorsUnsaved: '有 {{n}} 个错误，未保存',
+    saved: '规则已保存并生效',
+    reloaded: '已重新加载',
+    valid: '校验通过',
+    nErrors: '{{n}} 个错误',
+    nWarnings: '{{n}} 个警告'
+  },
+  captures: {
+    title: '抓包',
+    subtitle: '点击行查看请求与响应详情',
+    searchPlaceholder: '过滤：URL / 方法 / 状态码 / 命中规则',
+    clear: '清空',
+    export: '导出 HAR',
+    pause: '暂停',
+    resume: '继续',
+    emptyTitle: '还没有抓包记录',
+    emptyHint: '把浏览器/系统代理指向 jProxy 端口后访问任意页面',
+    thMethod: '方法',
+    thStatus: '状态',
+    thUrl: 'URL',
+    thType: '类型',
+    thSize: '大小',
+    thTime: '耗时'
+  },
+  detail: {
+    empty: '选择左侧一条记录查看详情',
+    tabGeneral: '概要',
+    tabRequest: '请求',
+    tabResponse: '响应',
+    tabRules: '命中规则',
+    loading: '加载中…',
+    httpVersion: 'HTTP 版本',
+    remoteIp: '远端地址',
+    dns: 'DNS',
+    connect: '连接',
+    firstByte: '首字节',
+    duration: '总耗时',
+    reqSize: '请求体大小',
+    resSize: '响应体大小',
+    statusMessage: '状态说明',
+    error: '错误',
+    noRules: '没有命中任何规则',
+    lineTooltip: '第 {{line}} 行 · 点击定位',
+    valueRefs: '引用值块：{{names}}',
+    pretty: '格式化',
+    raw: '原始',
+    noContent: '（无内容）'
+  },
+  plugins: {
+    title: '插件',
+    subtitle: '已注册的操作符与脚本钩子',
+    emptyTitle: '暂无插件',
+    emptyHint: '通过 <code>registerPlugin()</code> 注册自定义操作符与脚本钩子。',
+    custom: '自定义操作符'
+  },
+  docs: {
+    title: '规则文档',
+    subtitle: '匹配模式、语法与全部操作符速查',
+    openBtn: '查看完整文档',
+    quickStart: '快速上手',
+    quickIntro: '每行规则由「匹配模式 + 若干操作符」组成，操作符写成 name://value。',
+    patternsTitle: '匹配模式',
+    priority: '优先级：exact > wildcard > regexp > path > all，同优先级按文件行号。',
+    syntaxTitle: '通用语法',
+    operatorsTitle: '全部操作符',
+    opRequest: '请求阶段',
+    opResponse: '响应阶段',
+    opBoth: '通用',
+    syntax: '语法',
+    example: '示例',
+    clickCopy: '点击示例可复制',
+    patterns: {
+      exact: '精确匹配域名',
+      wildcard: '通配子域名',
+      regexp: '正则匹配完整 URL',
+      path: '仅匹配路径',
+      all: '匹配所有请求'
+    },
+    syntaxItems: {
+      group: '声明分组，后续规则归属该组',
+      disabled: '禁用该行规则',
+      valueBlock: '值块开始（文件末尾），可多行；用 {name} 引用',
+      combine: '多个操作符可组合使用'
+    }
+  },
+  vscode: {
+    matchedRules: '命中规则：{{rules}}',
+    none: '无',
+    openPanel: '打开面板',
+    statusRunning: '$(radio-tower) jProxy :{{port}}',
+    statusStopped: '$(radio-tower) jProxy 已停止',
+    runningTooltip: 'jProxy 正在运行（点击打开面板）',
+    stoppedTooltip: 'jProxy 未运行（点击打开面板）',
+    startFailed: 'jProxy 启动失败：{{message}}',
+    rulesNotSaved: '规则存在错误，未保存',
+    bundleMissing: 'jProxy webview bundle 缺失，请先运行 npm run compile'
+  }
+};
+
+const enUS: typeof zhCN = {
+  common: {
+    language: 'Language',
+    theme: 'Theme',
+    light: 'Light',
+    dark: 'Dark',
+    system: 'System',
+    followSystem: 'Follow system',
+    copy: 'Copy',
+    copied: 'Copied',
+    none: '(empty)',
+    chars: '{{n}} chars'
+  },
+  nav: { overview: 'Overview', rules: 'Rules', captures: 'Captures', plugins: 'Plugins', docs: 'Docs' },
+  topbar: {
+    proxy: 'Proxy',
+    proxyOn: 'Proxy :{{port}}',
+    proxyOff: 'Proxy stopped',
+    captures: 'Captures {{n}}',
+    disconnected: 'Disconnected',
+    startProxy: 'Start proxy',
+    stopProxy: 'Stop proxy'
+  },
+  sidebar: { rulesFile: 'Rules file', save: 'Save', comment: 'Comment' },
+  overview: {
+    title: 'Overview',
+    subtitle: 'Status and quick start',
+    quickStart: 'Quick start',
+    quickStartCode: '# 1. Trust the root CA (HTTPS capture)\njproxy ca\n\n# 2. Start the proxy\njproxy start\n\n# 3. Set the system proxy (or configure 127.0.0.1:8899 manually)\njproxy proxy 127.0.0.1:8899',
+    syntax: 'Rule syntax',
+    syntaxCode: '# pattern  operator://value  operator://value\napi.example.com/v1/*  resHeaders://{"x-mock":"true"}  resBody://{mockJson}\n\n```mockJson\n{"ok":true,"from":"jproxy"}\n```',
+    priority: 'Match priority: <code>exact &gt; wildcard &gt; regexp &gt; path &gt; all</code>. See the operator cheat sheet on the Rules page.',
+    stats: { port: 'Proxy port', managePort: 'Console port', rules: 'Rules loaded', captures: 'Captures', pid: 'Process PID' }
+  },
+  rules: {
+    title: 'Rules',
+    subtitle: 'Validated as you type; changes apply on save',
+    save: 'Save rules',
+    reload: 'Reload',
+    autocomplete: 'Autocomplete:',
+    confirm: 'Confirm',
+    saveHint: 'Save:',
+    tabIssues: 'Issues',
+    tabOps: 'Operators',
+    tabValues: 'Values',
+    noIssues: 'No issues found, rules look good ✓',
+    issueLine: 'Line {{line}}',
+    error: 'Error',
+    warning: 'Warning',
+    reqPhase: 'Request phase',
+    resPhase: 'Response phase',
+    copyExample: 'Click to copy example',
+    copied: 'Copied: {{example}}',
+    valuesHint: 'Value blocks can also be appended to the rules file (```name … ```). Values here are merged with file blocks; file blocks win.',
+    errorsUnsaved: '{{n}} errors, not saved',
+    saved: 'Rules saved and applied',
+    reloaded: 'Reloaded',
+    valid: 'Validation passed',
+    nErrors: '{{n}} errors',
+    nWarnings: '{{n}} warnings'
+  },
+  captures: {
+    title: 'Captures',
+    subtitle: 'Click a row to inspect request and response details',
+    searchPlaceholder: 'Filter: URL / method / status / matched rule',
+    clear: 'Clear',
+    export: 'Export HAR',
+    pause: 'Pause',
+    resume: 'Resume',
+    emptyTitle: 'No captures yet',
+    emptyHint: 'Point your browser/system proxy at the jProxy port, then visit any page',
+    thMethod: 'Method',
+    thStatus: 'Status',
+    thUrl: 'URL',
+    thType: 'Type',
+    thSize: 'Size',
+    thTime: 'Time'
+  },
+  detail: {
+    empty: 'Select a capture on the left to see details',
+    tabGeneral: 'General',
+    tabRequest: 'Request',
+    tabResponse: 'Response',
+    tabRules: 'Matched rules',
+    loading: 'Loading…',
+    httpVersion: 'HTTP version',
+    remoteIp: 'Remote address',
+    dns: 'DNS',
+    connect: 'Connect',
+    firstByte: 'First byte',
+    duration: 'Total time',
+    reqSize: 'Request size',
+    resSize: 'Response size',
+    statusMessage: 'Status text',
+    error: 'Error',
+    noRules: 'No rules matched',
+    lineTooltip: 'Line {{line}} · click to jump',
+    valueRefs: 'Value blocks: {{names}}',
+    pretty: 'Pretty',
+    raw: 'Raw',
+    noContent: '(no content)'
+  },
+  plugins: {
+    title: 'Plugins',
+    subtitle: 'Registered operators and script hooks',
+    emptyTitle: 'No plugins',
+    emptyHint: 'Register custom operators and script hooks via <code>registerPlugin()</code>.',
+    custom: 'Custom operators'
+  },
+  docs: {
+    title: 'Rule documentation',
+    subtitle: 'Match patterns, syntax and all operators',
+    openBtn: 'Open full docs',
+    quickStart: 'Quick start',
+    quickIntro: 'Each rule is "pattern + operators"; write operators as name://value.',
+    patternsTitle: 'Match patterns',
+    priority: 'Priority: exact > wildcard > regexp > path > all; same priority follows file order.',
+    syntaxTitle: 'General syntax',
+    operatorsTitle: 'All operators',
+    opRequest: 'Request phase',
+    opResponse: 'Response phase',
+    opBoth: 'General',
+    syntax: 'Syntax',
+    example: 'Example',
+    clickCopy: 'Click an example to copy',
+    patterns: {
+      exact: 'Exact host match',
+      wildcard: 'Wildcard subdomains',
+      regexp: 'Regex against full URL',
+      path: 'Path only',
+      all: 'Match every request'
+    },
+    syntaxItems: {
+      group: 'Declare a group; following rules belong to it',
+      disabled: 'Disable this rule line',
+      valueBlock: 'Value block start (at file end), multiline; reference with {name}',
+      combine: 'Multiple operators can be combined'
+    }
+  },
+  vscode: {
+    matchedRules: 'Matched rules: {{rules}}',
+    none: 'none',
+    openPanel: 'Open panel',
+    statusRunning: '$(radio-tower) jProxy :{{port}}',
+    statusStopped: '$(radio-tower) jProxy stopped',
+    runningTooltip: 'jProxy is running (click to open panel)',
+    stoppedTooltip: 'jProxy is stopped (click to open panel)',
+    startFailed: 'Failed to start jProxy: {{message}}',
+    rulesNotSaved: 'Rules contain errors and were not saved',
+    bundleMissing: 'jProxy webview bundle is missing; run npm run compile first'
+  }
+};
+
+export const messages: Record<LocaleCode, typeof zhCN> = { 'zh-CN': zhCN, 'en-US': enUS };
+
+export type TranslateParams = Record<string, string | number>;
+
+function readStoredLocale(): LocaleCode | undefined {
+  try {
+    if (typeof localStorage === 'undefined') return undefined;
+    const saved = localStorage.getItem(LOCALE_STORAGE_KEY);
+    if (saved && (SUPPORTED_LOCALES as readonly string[]).includes(saved)) return saved as LocaleCode;
+  } catch {
+    /* storage may be disabled */
+  }
+  return undefined;
+}
+
+/** 按系统语言推断：中文 → zh-CN，英文 → en-US，其他回退 zh-CN */
+export function detectLocaleFromSystem(): LocaleCode {
+  try {
+    const language = typeof navigator !== 'undefined' ? navigator.language : '';
+    if (language) {
+      if (language.toLowerCase().startsWith('zh')) return 'zh-CN';
+      if (language.toLowerCase().startsWith('en')) return 'en-US';
+    }
+  } catch {
+    /* ignore */
+  }
+  return 'zh-CN';
+}
+
+function detectLocale(): LocaleCode {
+  const saved = readStoredLocale();
+  return saved || detectLocaleFromSystem();
+}
+
+let currentLocale: LocaleCode = detectLocale();
+const listeners = new Set<() => void>();
+
+function syncDocument(): void {
+  try {
+    if (typeof document !== 'undefined') document.documentElement.lang = currentLocale;
+  } catch {
+    /* ignore */
+  }
+}
+syncDocument();
+
+export function getLocale(): LocaleCode {
+  return currentLocale;
+}
+
+function lookup(pack: typeof zhCN, key: string): string | undefined {
+  let value: unknown = pack;
+  for (const part of key.split('.')) {
+    if (value === null || typeof value !== 'object') return undefined;
+    value = (value as Record<string, unknown>)[part];
+  }
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** 翻译；支持 {{name}} 插值，缺失 key 回退中文再回退 key 本身 */
+export function t(key: string, params?: TranslateParams): string {
+  const raw = lookup(messages[currentLocale], key) ?? lookup(messages['zh-CN'], key) ?? key;
+  if (!params) return raw;
+  return raw.replace(/\{\{(\w+)\}\}/g, (full, name: string) =>
+    params[name] === undefined ? full : String(params[name])
+  );
+}
+
+export function setLocale(next: LocaleCode): void {
+  setLocaleCore(next, true);
+}
+
+/** 供 UI 切换按钮使用：中英文之间切换 */
+export function toggleLocale(): LocaleCode {
+  setLocale(currentLocale === 'zh-CN' ? 'en-US' : 'zh-CN');
+  return currentLocale;
+}
+
+export function subscribeLocale(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** 用户曾手动选择过语言？（localStorage 有值即为显式选择，此时不再跟随系统） */
+export function hasExplicitLocale(): boolean {
+  return readStoredLocale() !== undefined;
+}
+
+/** 系统语言变化时：仅当用户未手动选择过才跟随（返回清理函数） */
+export function watchSystemLocale(): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => undefined;
+  const handler = () => {
+    if (hasExplicitLocale()) return;
+    const next = detectLocaleFromSystem();
+    if (next !== currentLocale) setLocaleCore(next, false);
+  };
+  window.addEventListener('languagechange', handler);
+  return () => window.removeEventListener('languagechange', handler);
+}
+
+/** 内部：切换语言，可选是否写入 localStorage（跟随系统时不写） */
+function setLocaleCore(next: LocaleCode, persist: boolean): void {
+  if (!(SUPPORTED_LOCALES as readonly string[]).includes(next) || next === currentLocale) return;
+  currentLocale = next;
+  if (persist) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(LOCALE_STORAGE_KEY, next);
+    } catch {
+      /* ignore */
+    }
+  }
+  syncDocument();
+  for (const listener of listeners) listener();
+}
+
+/** 首屏语言脚本：在 bundle 执行前同步 <html lang>，默认跟随系统语言 */
+export function localeBootstrapScript(): string {
+  return `(function(){try{var r=document.documentElement;var l=localStorage.getItem('${LOCALE_STORAGE_KEY}');if(l!=='zh-CN'&&l!=='en-US'){var n=(navigator.language||'').toLowerCase();l=n.indexOf('zh')===0?'zh-CN':(n.indexOf('en')===0?'en-US':'zh-CN');}r.lang=l;}catch(e){}})();`;
+}
+
+/** 供测试使用：仅重置内存状态，不写 localStorage */
+export function resetLocaleForTest(locale: LocaleCode = 'zh-CN'): void {
+  currentLocale = locale;
+  syncDocument();
+}

@@ -54,7 +54,8 @@ export function toHeaderMap(headers: Record<string, string>): Record<string, str
 
 /** 解析 {name} 引用；未找到时保留原文，便于排查拼写错误 */
 export function resolveValue(input: string, values: Record<string, string>): string {
-  return input.replace(/\{([^{}]+)\}/g, (full, name: string) => {
+  // 只替换 {name} 形式（name 为标识符）；JSON 对象 {"k":"v"} 里的花括号不会被误当作引用
+  return input.replace(/\{([\w.-]+)\}/g, (full, name: string) => {
     const value = values[name.trim()];
     return value === undefined ? full : value;
   });

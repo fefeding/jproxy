@@ -6,6 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ReverseRoute } from '../types';
 import { DEFAULT_CONFIG_NAME, DEFAULT_MANAGE_PORT, DEFAULT_PROXY_PORT, DEFAULT_VALUES_NAME } from './constants';
+import { defaultRulesComment } from '../rules/reference';
+
+function localeFromEnvironment(): 'zh-CN' | 'en-US' {
+  const value = process.env.LC_ALL || process.env.LANG || process.env.LC_MESSAGES || '';
+  return value.toLowerCase().startsWith('en') ? 'en-US' : 'zh-CN';
+}
 import { safeJson } from './util';
 
 export interface JProxyConfig {
@@ -70,7 +76,7 @@ export async function loadRules(): Promise<StoredRules> {
   try {
     raw = await fsp.readFile(config.rulesFile, 'utf8');
   } catch {
-    raw = '# 在此编写规则，例如：\n# example.com  resHeaders://{mockHeader}\n';
+    raw = defaultRulesComment(localeFromEnvironment());
     await saveRules(raw, {});
   }
   let values: Record<string, string> = {};

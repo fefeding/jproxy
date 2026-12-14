@@ -136,8 +136,14 @@ async function start(flags: CliFlags): Promise<void> {
     getStatus: (): Record<string, unknown> => ({
       port: proxy.listeningPort,
       managePort: manageServer.listeningPort,
-      pid: process.pid
-    })
+      pid: process.pid,
+      rulesFile: config.rulesFile
+    }),
+    actions: {
+      setSystemProxy: async (address) => {
+        await systemProxy(address || '0', true);
+      }
+    }
   });
   const manage = await manageServer.listen();
 
@@ -206,7 +212,7 @@ async function caCommand(): Promise<void> {
   console.log(CertificateManager.installHint(paths));
 }
 
-async function systemProxy(value: string | undefined): Promise<void> {
+async function systemProxy(value: string | undefined, quiet = false): Promise<void> {
   const config = await loadConfig();
   const port = value && value !== '0' ? Number(value.split(':').pop()) || DEFAULT_PROXY_PORT : 0;
   const host = value && value !== '0' ? value.split(':')[0] || '127.0.0.1' : '127.0.0.1';
@@ -252,6 +258,7 @@ async function systemProxy(value: string | undefined): Promise<void> {
       throw new Error(`${cmd} failed: ${(err as Error).message}. 请手动设置系统代理为 ${host}:${config.port}`);
     }
   }
+  if (quiet) return;
   console.log(port ? `system proxy set to ${host}:${port}` : 'system proxy disabled');
 }
 

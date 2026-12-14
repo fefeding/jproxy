@@ -1,6 +1,7 @@
 /**
- * 管理服务器：规则/值读写、抓包查询、插件列表与内置控制台。
+ * 管理服务器：规则/值读写与校验、抓包查询/详情/删除/导出、插件与操作符参考。
  * 与代理端口分离，CLI 默认监听 8900，VSCode 插件可以直接在进程内复用。
+ * 控制台页面见 ./console。
  * @module manage/server
  */
 
@@ -11,6 +12,9 @@ import type { RuleEngine } from '../rules/engine';
 import type { CaptureStore } from '../core/capture-store';
 import { getPlugins } from '../plugin/index';
 import { PRODUCT_NAME } from '../core/constants';
+import { getOperatorReference, testPattern, validateRules } from '../rules';
+import { toHar } from '../core/har';
+import { consoleHtml } from './console';
 
 export interface ManageServerOptions {
   port: number;
@@ -19,6 +23,10 @@ export interface ManageServerOptions {
   captures: CaptureStore;
   onRulesChanged?: (raw: string, values: Record<string, string>) => void | Promise<void>;
   getStatus?: () => Record<string, unknown>;
+  /** 供 UI 控制系统代理等外部动作 */
+  actions?: {
+    setSystemProxy?: (address: string | null) => Promise<void>;
+  };
 }
 
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
@@ -26,9 +34,20 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': String(body.length),
+    'cache-control': 'no-store',
     'access-control-allow-origin': '*',
     'access-control-allow-headers': 'content-type',
     'access-control-allow-methods': 'GET,PUT,DELETE,OPTIONS'
+  });
+  res.end(body);
+}
+
+function sendDownload(res: ServerResponse, filename: string, content: string): void {
+  const body = Buffer.from(content, 'utf8');
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-disposition': `attachment; filename="${filename}"`,
+    'content-length': String(body.length)
   });
   res.end(body);
 }
@@ -39,48 +58,10 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-/** 内置控制台：规则编辑、实时抓包、状态。纯原生 JS，无前端构建依赖。 */
-export function dashboardHtml(): string {
-  return `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${PRODUCT_NAME} console</title>
-<style>
-body{margin:0;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1f2328;background:#f6f8fa}
-header{padding:14px 20px;background:#24292f;color:#fff;display:flex;align-items:center;gap:16px}
-header b{font-size:18px}header span{opacity:.7;font-size:12px}
-nav{display:flex;gap:4px;padding:10px 20px;background:#fff;border-bottom:1px solid #d0d7de}
-nav button{border:1px solid #d0d7de;background:#fff;border-radius:6px;padding:6px 14px;cursor:pointer}
-nav button.active{background:#0969da;color:#fff;border-color:#0969da}
-main{padding:20px;max-width:1200px;margin:0 auto}
-textarea{width:100%;min-height:420px;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;padding:12px;border:1px solid #d0d7de;border-radius:6px;box-sizing:border-box}
-button.primary{background:#0969da;color:#fff;border:1px solid #0969da;border-radius:6px;padding:7px 16px;cursor:pointer}
-table{width:100%;border-collapse:collapse;background:#fff}th,td{border:1px solid #d0d7de;padding:6px 8px;text-align:left;vertical-align:top}
-th{background:#f6f8fa}td.method{white-space:nowrap;color:#0969da}td.body{max-width:320px;max-height:90px;overflow:auto;font:12px ui-monospace,monospace}
-.hidden{display:none}.hint{color:#57606a;font-size:12px;margin:8px 0}
-</style></head><body>
-<header><b>${PRODUCT_NAME}</b><span>rule-driven network debugger</span><span id="status"></span></header>
-<nav><button data-tab="rules" class="active">规则</button><button data-tab="captures">抓包</button><button data-tab="plugins">插件</button></nav>
-<main>
-<section id="tab-rules"><p class="hint">语法：<code>example.com  resBody://{"ok":true}  statusCode://200</code>；值引用用 <code>{name}</code>，在下方 values.json 定义。</p>
-<textarea id="rules"></textarea><p class="hint">values.json</p><textarea id="values" style="min-height:120px"></textarea>
-<p><button class="primary" id="save">保存规则</button> <span id="saved"></span></p></section>
-<section id="tab-captures" class="hidden"><p><button id="refresh">刷新</button> <button id="clear">清空</button></p>
-<table><thead><tr><th>时间</th><th>方法</th><th>URL</th><th>状态</th><th>命中规则</th><th>耗时</th></tr></thead><tbody id="rows"></tbody></table></section>
-<section id="tab-plugins" class="hidden"><pre id="plugins"></pre></section>
-</main>
-<script>
-const $=s=>document.querySelector(s);
-let tab='rules';
-document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x===b));['rules','captures','plugins'].forEach(t=>$('#tab-'+t).classList.toggle('hidden',t!==tab));if(tab==='captures')loadCaptures();if(tab==='plugins')loadPlugins();});
-async function loadRules(){const r=await(await fetch('/api/rules')).json();$('#rules').value=r.raw;$('#values').value=JSON.stringify(r.values,null,2);}
-$('#save').onclick=async()=>{let values={};try{values=JSON.parse($('#values').value||'{}')}catch(e){$('#saved').textContent='values.json 不是合法 JSON';return;}const r=await fetch('/api/rules',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({raw:$('#rules').value,values})});$('#saved').textContent=r.ok?'已保存':'保存失败';};
-async function loadCaptures(){const list=await(await fetch('/api/captures?limit=100')).json();$('#rows').innerHTML=list.map(c=>'<tr><td>'+escapeHtml(new Date(c.startedAt).toLocaleTimeString())+'</td><td class="method">'+escapeHtml(c.method||'')+'</td><td>'+escapeHtml(c.url||'')+'</td><td>'+escapeHtml(String(c.statusCode||''))+'</td><td>'+escapeHtml((c.matchedRules||[]).join(', '))+'</td><td>'+escapeHtml(String(c.timing&&c.timing.duration||0))+'ms</td></tr>').join('');}
-function escapeHtml(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
-$('#refresh').onclick=loadCaptures;$('#clear').onclick=async()=>{await fetch('/api/captures',{method:'DELETE'});loadCaptures();};
-async function loadPlugins(){$('#plugins').textContent=JSON.stringify(await(await fetch('/api/plugins')).json(),null,2);}
-async function loadStatus(){$('#status').textContent='captures: '+(await(await fetch('/api/status')).json()).captures;}
-loadRules();loadStatus();setInterval(()=>{if(tab==='captures')loadCaptures();if(tab==='plugins')loadPlugins();loadStatus();},3000);
-</script></body></html>`;
+function clampLimit(raw: string | null, fallback: number, max: number): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(max, Math.floor(value));
 }
 
 export class ManageServer implements ProxyHandle {
@@ -107,56 +88,220 @@ export class ManageServer implements ProxyHandle {
     return this.port;
   }
 
+  private extraOperators(): string[] {
+    const builtin = new Set(getOperatorReference().map((ref) => ref.name));
+    return this.options.engine.operatorNames().filter((name) => !builtin.has(name));
+  }
+
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const { pathname, searchParams } = url;
     try {
       if (req.method === 'OPTIONS') return sendJson(res, 204, {});
-      if (url.pathname === '/' || url.pathname === '/index.html') {
-        const body = Buffer.from(dashboardHtml(), 'utf8');
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': String(body.length) });
+      if ((pathname === '/' || pathname === '/index.html') && req.method === 'GET') {
+        const body = Buffer.from(consoleHtml(), 'utf8');
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': String(body.length),
+          'cache-control': 'no-store'
+        });
         res.end(body);
         return;
       }
-      if (url.pathname === '/api/status') {
+
+      if (pathname === '/api/status' && req.method === 'GET') {
         return sendJson(res, 200, {
           product: PRODUCT_NAME,
+          version: '0.1.0',
           captures: this.options.captures.size,
+          rules: this.options.engine.getRuleSet().rules.length,
+          operators: this.extraOperators(),
           ...(this.options.getStatus?.() || {})
         });
       }
-      if (url.pathname === '/api/rules' && req.method === 'GET') {
-        const set = this.options.engine.getRuleSet();
-        return sendJson(res, 200, { raw: set.raw, values: set.values });
+
+      if (pathname === '/api/rules') {
+        if (req.method === 'GET') {
+          const set = this.options.engine.getRuleSet();
+          return sendJson(res, 200, {
+            raw: set.raw,
+            values: set.values,
+            validation: validateRules(set.raw, this.extraOperators())
+          });
+        }
+        if (req.method === 'PUT') {
+          let body: { raw?: unknown; values?: unknown };
+          try {
+            body = JSON.parse(await readBody(req)) as { raw?: unknown; values?: unknown };
+          } catch {
+            return sendJson(res, 400, { message: '请求体不是合法 JSON' });
+          }
+          if (typeof body.raw !== 'string') return sendJson(res, 400, { message: 'raw must be a string' });
+          const values = body.values && typeof body.values === 'object' ? (body.values as Record<string, string>) : {};
+          const validation = validateRules(body.raw, this.extraOperators());
+          if (!validation.ok) {
+            return sendJson(res, 422, { message: '规则存在错误，未保存', validation });
+          }
+          this.options.engine.setRules(body.raw, values);
+          try {
+            await this.options.onRulesChanged?.(body.raw, values);
+          } catch (err) {
+            return sendJson(res, 500, { message: `规则已生效，但写入文件失败：${(err as Error).message}` });
+          }
+          return sendJson(res, 200, { ok: true, validation });
+        }
       }
-      if (url.pathname === '/api/rules' && req.method === 'PUT') {
-        const body = JSON.parse(await readBody(req)) as { raw?: string; values?: Record<string, string> };
+
+      if (pathname === '/api/rules/validate' && req.method === 'POST') {
+        const body = JSON.parse(await readBody(req)) as { raw?: unknown };
         if (typeof body.raw !== 'string') return sendJson(res, 400, { message: 'raw must be a string' });
-        this.options.engine.setRules(body.raw, body.values);
-        await this.options.onRulesChanged?.(body.raw, body.values || {});
-        return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, validateRules(body.raw, this.extraOperators()));
       }
-      if (url.pathname === '/api/captures' && req.method === 'GET') {
-        const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 100));
-        return sendJson(res, 200, this.options.captures.listJson(limit));
+
+      if (pathname === '/api/rules/test' && req.method === 'POST') {
+        const body = JSON.parse(await readBody(req)) as { pattern?: unknown; url?: unknown };
+        if (typeof body.pattern !== 'string' || typeof body.url !== 'string') {
+          return sendJson(res, 400, { message: 'pattern and url are required' });
+        }
+        let matched = false;
+        try {
+          matched = testPattern(body.pattern, body.url);
+        } catch {
+          matched = false;
+        }
+        return sendJson(res, 200, { matched });
       }
-      if (url.pathname === '/api/captures' && req.method === 'DELETE') {
-        this.options.captures.clear();
-        return sendJson(res, 200, { ok: true });
+
+      if (pathname === '/api/operators' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          builtin: getOperatorReference(),
+          custom: this.extraOperators()
+        });
       }
-      if (url.pathname === '/api/plugins') {
+
+      if (pathname === '/api/plugins' && req.method === 'GET') {
         return sendJson(
           res,
           200,
-          getPlugins().map((plugin) => ({ name: plugin.name, version: plugin.version, ui: plugin.ui }))
+          getPlugins().map((plugin) => ({
+            name: plugin.name,
+            version: plugin.version,
+            ui: plugin.ui,
+            operators: (plugin.operators || []).map((operator) => operator.name),
+            scripts: Object.keys(plugin.scripts || {})
+          }))
         );
       }
+
+      if (pathname === '/api/captures') {
+        if (req.method === 'DELETE') {
+          this.options.captures.clear();
+          return sendJson(res, 200, { ok: true });
+        }
+        if (req.method === 'GET') {
+          const query = searchParams.get('q') || '';
+          const limit = clampLimit(searchParams.get('limit'), 200, 500);
+          const list = this.options.captures.filter(query, limit).map((ctx) => ({
+            id: ctx.id,
+            startedAt: ctx.startedAt,
+            method: ctx.method,
+            url: ctx.url,
+            host: ctx.host,
+            path: ctx.path,
+            isHttps: ctx.isHttps,
+            isWebSocket: ctx.isWebSocket,
+            statusCode: ctx.statusCode,
+            error: ctx.error,
+            timing: ctx.timing,
+            matchedRules: ctx.matchedRules.map((rule) => rule.raw),
+            reqBodySize: ctx.reqBody?.length ?? 0,
+            resBodySize: ctx.resBody?.length ?? 0,
+            mimeType: ctx.resHeaders['content-type'] || ''
+          }));
+          return sendJson(res, 200, { total: this.options.captures.size, items: list });
+        }
+      }
+
+      const captureMatch = /^\/api\/captures\/([A-Za-z0-9-]+)(?:\/(har))?$/.exec(pathname);
+      if (captureMatch) {
+        const ctx = this.options.captures.get(captureMatch[1]);
+        if (!ctx) return sendJson(res, 404, { message: 'capture not found' });
+        if (req.method === 'DELETE') {
+          this.options.captures.remove(ctx.id);
+          return sendJson(res, 200, { ok: true });
+        }
+        if (req.method === 'GET') {
+          if (captureMatch[2] === 'har') return sendJson(res, 200, JSON.parse(toHar([ctx])));
+          const set = this.options.engine.getRuleSet();
+          return sendJson(res, 200, {
+            id: ctx.id,
+            startedAt: ctx.startedAt,
+            endedAt: ctx.endedAt,
+            method: ctx.method,
+            url: ctx.url,
+            httpVersion: ctx.httpVersion,
+            isHttps: ctx.isHttps,
+            isWebSocket: ctx.isWebSocket,
+            statusCode: ctx.statusCode,
+            statusMessage: ctx.statusMessage,
+            remoteIp: ctx.remoteIp,
+            timing: ctx.timing,
+            error: ctx.error,
+            reqHeaders: ctx.reqHeaders,
+            resHeaders: ctx.resHeaders,
+            reqBody: ctx.reqBody ? ctx.reqBody.subarray(0, 256 * 1024).toString('utf8') : '',
+            resBody: ctx.resBody ? ctx.resBody.subarray(0, 256 * 1024).toString('utf8') : '',
+            reqBodySize: ctx.reqBody?.length ?? 0,
+            resBodySize: ctx.resBody?.length ?? 0,
+            matchedRules: ctx.matchedRules.map((rule) => ({
+              id: rule.id,
+              line: rule.line,
+              raw: rule.raw,
+              pattern: rule.pattern,
+              operators: rule.operators.map((op) => op.name),
+              valueRefs: Object.entries(set.values)
+                .filter(([name]) => rule.operators.some((op) => op.value.includes(`{${name}}`)))
+                .map(([name]) => name)
+            }))
+          });
+        }
+      }
+
+      if (pathname === '/api/export' && req.method === 'GET') {
+        const query = searchParams.get('q') || '';
+        const list = this.options.captures.filter(query, 500);
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        return sendDownload(res, `jproxy-${stamp}.har`, toHar(list));
+      }
+
+      if (pathname === '/api/system-proxy' && req.method === 'POST') {
+        if (!this.options.actions?.setSystemProxy) {
+          return sendJson(res, 501, { message: '当前运行方式不支持设置系统代理，请使用 jproxy proxy 命令' });
+        }
+        const body = JSON.parse(await readBody(req)) as { address?: unknown };
+        if (body.address !== null && typeof body.address !== 'string') {
+          return sendJson(res, 400, { message: 'address must be a string or null' });
+        }
+        try {
+          await this.options.actions.setSystemProxy(body.address);
+        } catch (err) {
+          return sendJson(res, 500, { message: (err as Error).message });
+        }
+        return sendJson(res, 200, { ok: true, address: body.address });
+      }
+
       sendJson(res, 404, { message: 'not found' });
     } catch (err) {
-      sendJson(res, 400, { message: (err as Error).message });
+      sendJson(res, 500, { message: (err as Error).message });
     }
   }
 
   async close(): Promise<void> {
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
+}
+
+/** 兼容旧调用：返回控制台页面 */
+export function dashboardHtml(): string {
+  return consoleHtml();
 }
