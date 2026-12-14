@@ -42,6 +42,7 @@ export class ForwardProxy implements ProxyHandle {
   private readonly mitmServer: http.Server;
   private tlsServer?: tls.Server;
   private certManager?: CertificateManager;
+  private initialized = false;
   private port = 0;
   private readonly sockets = new Set<Duplex>();
 
@@ -69,7 +70,9 @@ export class ForwardProxy implements ProxyHandle {
     }
   }
 
-  async listen(): Promise<this> {
+  /** 初始化 CA / TLS 资源；共享 listener 模式下只调用此方法，不创建额外监听。失败时允许重试。 */
+  async init(): Promise<this> {
+    if (this.initialized) return this;
     if (this.options.mitm !== false) {
       this.certManager = await CertificateManager.create(this.options.caDir || defaultCADir());
       const defaultCert = this.certManager.sign('localhost');
@@ -94,7 +97,12 @@ export class ForwardProxy implements ProxyHandle {
       );
       this.tlsServer.on('tlsClientError', () => undefined);
     }
+    this.initialized = true;
+    return this;
+  }
 
+  async listen(): Promise<this> {
+    await this.init();
     await new Promise<void>((resolve, reject) => {
       this.httpServer.once('error', reject);
       this.httpServer.listen(this.options.port, this.options.host || '127.0.0.1', resolve);
@@ -102,6 +110,58 @@ export class ForwardProxy implements ProxyHandle {
     const address = this.httpServer.address();
     this.port = typeof address === 'object' && address ? address.port : this.options.port;
     return this;
+  }
+
+  /** 共享 listener 模式下回填实际监听端口，供 status 使用。 */
+  setListeningPort(port: number): void {
+    this.port = port;
+  }
+
+  /** 共享 listener 的请求入口。 */
+  handleRequest(req: IncomingMessage, res: ServerResponse, isHttps = false): Promise<void> {
+    return this.handleHttp(req, res, isHttps);
+  }
+
+  /** 共享 listener 的 CONNECT 入口。 */
+  handleConnectRequest(req: IncomingMessage, socket: Socket, head: Buffer): Promise<void> {
+    return this.handleConnect(req, socket, head);
+  }
+
+  /** 共享 listener 的 WebSocket upgrade 入口。 */
+  handleUpgradeRequest(req: IncomingMessage, socket: Socket, head: Buffer, isHttps = false): Promise<void> {
+    return this.handleUpgrade(req, socket, head, isHttps);
+  }
+
+  /**
+   * 把代理协议处理绑定到外部 http.Server（共享监听模式）。
+   * request 事件先交给 shouldManage 判断，命中则调用 onManage，否则进入代理；connect / upgrade 始终走代理。
+   * 返回外部 server 上需要销毁的 socket 集合，供关闭时使用。
+   */
+  attach(
+    server: http.Server,
+    onManage: (req: IncomingMessage, res: ServerResponse) => void,
+    shouldManage: (req: IncomingMessage) => boolean
+  ): Set<Socket> {
+    const sockets = new Set<Socket>();
+    server.on('request', (req, res) => {
+      if (shouldManage(req)) return onManage(req, res);
+      void this.handleRequest(req, res, false);
+    });
+    server.on('connect', (req, socket, head) => {
+      void this.handleConnectRequest(req, socket as Socket, head);
+    });
+    server.on('upgrade', (req, socket, head) => {
+      void this.handleUpgradeRequest(req, socket as Socket, head, false);
+    });
+    server.on('connection', (socket) => {
+      const client = socket as Socket;
+      sockets.add(client);
+      client.on('close', () => sockets.delete(client));
+    });
+    server.on('clientError', (_err, socket) => {
+      if (!socket.destroyed) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    });
+    return sockets;
   }
 
   get listeningPort(): number {

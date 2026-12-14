@@ -343,7 +343,8 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
         grid.innerHTML = '';
         const stats: Array<[string, string, string]> = [
           [t('overview.stats.port'), port > 0 ? String(port) : '—', port > 0 ? 'ok' : ''],
-          [t('overview.stats.managePort'), String(status.managePort || '—'), ''],
+          // 共享端口时控制台与代理同端口，不再重复展示
+          ...(status.sharedPort ? [] : [[t('overview.stats.managePort'), String(status.managePort || '—'), ''] as [string, string, string]]),
           [t('overview.stats.rules'), String(status.rules ?? 0), ''],
           [t('overview.stats.captures'), String(total), '']
         ];

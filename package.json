@@ -1,6 +1,6 @@
 {
-  "name": "jproxy",
-  "version": "0.1.0",
+  "name": "@fefeding/jproxy",
+  "version": "0.1.1",
   "description": "基于规则的可扩展网络调试代理：HTTP/HTTPS/HTTP2/WebSocket/TCP 抓包与改写，支持正向代理、SOCKS5 与反向代理，可作为 npm 模块或 VS Code 插件使用",
   "main": "./dist/jproxy.cjs",
   "module": "./dist/jproxy.esm.js",
@@ -68,12 +68,16 @@
     "node": ">=18.0.0",
     "npm": ">=8.0.0"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "files": [
     "dist/*.js",
     "dist/*.cjs",
     "dist/*.d.ts",
     "bin/*",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE"
   ]
 }

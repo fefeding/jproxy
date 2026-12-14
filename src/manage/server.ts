@@ -1,6 +1,6 @@
 /**
  * 管理服务器：规则/值读写与校验、抓包查询/详情/删除/导出、插件与操作符参考。
- * 与代理端口分离，CLI 默认监听 8900，VSCode 插件可以直接在进程内复用。
+ * 可独立监听，也可由外部 http.Server 分流后调用 handle()（CLI 共享端口模式）。
  * 控制台页面见 ./console。
  * @module manage/server
  */
@@ -88,12 +88,18 @@ export class ManageServer implements ProxyHandle {
     return this.port;
   }
 
+  /** 共享 listener 模式下回填实际监听端口，供 status 使用。 */
+  setListeningPort(port: number): void {
+    this.port = port;
+  }
+
   private extraOperators(): string[] {
     const builtin = new Set(getOperatorReference().map((ref) => ref.name));
     return this.options.engine.operatorNames().filter((name) => !builtin.has(name));
   }
 
-  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  /** 请求处理入口；独立 listen 与共享 listener 两条路径共用。 */
+  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const { pathname, searchParams } = url;
     try {
@@ -297,6 +303,7 @@ export class ManageServer implements ProxyHandle {
   }
 
   async close(): Promise<void> {
+    if (!this.server.listening) return;
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
 }

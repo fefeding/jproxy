@@ -126,7 +126,7 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
   const raw = await readRules();
   try {
     proxy = new ForwardProxy({
-      port: cfg.get<number>('proxyPort') || 8899,
+      port: cfg.get<number>('proxyPort') || 9981,
       mitm: cfg.get<boolean>('mitm') !== false,
       caDir: defaultCADir(),
       rules: raw,

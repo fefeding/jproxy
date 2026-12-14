@@ -7,6 +7,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import os from 'node:os';
+import http from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ProxyHandle } from './types';
 import type { JProxyConfig } from './core/config';
 import {
@@ -37,6 +39,38 @@ interface CliFlags {
   mitm?: boolean;
   daemon?: boolean;
   caDir?: string;
+}
+
+/** 管理端只允许本机访问；兼容 IPv4-mapped IPv6 写法。 */
+export function isLoopbackAddress(address?: string): boolean {
+  if (!address) return false;
+  const normalized = address.toLowerCase().replace(/^::ffff:/, '');
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
+}
+
+/** 判断请求是否属于管理端：绝对 URL 始终是代理请求，只有 origin-form 的固定路径进入管理端。 */
+export function isManageRequest(req: IncomingMessage): boolean {
+  const raw = req.url || '/';
+  if (/^https?:\/\//i.test(raw)) return false;
+  let pathname: string;
+  try {
+    pathname = new URL(raw, 'http://localhost').pathname;
+  } catch {
+    return false;
+  }
+  return pathname === '/' || pathname === '/index.html' || pathname === '/api' || pathname.startsWith('/api/');
+}
+
+function denyManagement(req: IncomingMessage, res: ServerResponse): void {
+  // 排空未读请求体并关闭连接，避免 keep-alive 连接上残留字节被当成下一个请求
+  req.resume();
+  const body = Buffer.from('jProxy management is loopback-only\n');
+  res.writeHead(403, {
+    'content-type': 'text/plain; charset=utf-8',
+    'content-length': String(body.length),
+    connection: 'close'
+  });
+  res.end(body);
 }
 
 function parseFlags(args: string[]): CliFlags {
@@ -110,6 +144,11 @@ async function start(flags: CliFlags): Promise<void> {
   }
 
   const config = withOverrides(await loadConfig(), flags);
+  if (flags.managePort !== undefined && flags.managePort !== config.port) {
+    console.log(
+      `${PRODUCT_NAME} note: proxy and console share one port; --manage-port ${flags.managePort} is ignored`
+    );
+  }
   const stored = await loadRules();
   const captures = new CaptureStore();
   const log = (message: string) => console.log(`[${PRODUCT_NAME}] ${message}`);
@@ -125,17 +164,18 @@ async function start(flags: CliFlags): Promise<void> {
     onCapture: (ctx) => captures.push(ctx),
     onLog: log
   });
-  await proxy.listen();
+  await proxy.init();
 
   const manageServer: ManageServer = new ManageServer({
-    port: config.managePort,
-    host: flags.host || '127.0.0.1',
+    port: config.port,
+    host: '127.0.0.1',
     engine: proxy.engine,
     captures,
     onRulesChanged: (raw, values) => saveRules(raw, values),
     getStatus: (): Record<string, unknown> => ({
       port: proxy.listeningPort,
       managePort: manageServer.listeningPort,
+      sharedPort: true,
       pid: process.pid,
       rulesFile: config.rulesFile
     }),
@@ -145,9 +185,22 @@ async function start(flags: CliFlags): Promise<void> {
       }
     }
   });
-  const manage = await manageServer.listen();
 
-  const handles: ProxyHandle[] = [manage];
+  const sharedServer = http.createServer();
+  const sharedSockets = proxy.attach(sharedServer, (req, res) => {
+    if (!isLoopbackAddress(req.socket.remoteAddress)) return denyManagement(req, res);
+    void manageServer.handle(req, res);
+  }, isManageRequest);
+  await new Promise<void>((resolve, reject) => {
+    sharedServer.once('error', reject);
+    sharedServer.listen(config.port, flags.host || '0.0.0.0', resolve);
+  });
+  const address = sharedServer.address();
+  const sharedPort = typeof address === 'object' && address ? address.port : config.port;
+  proxy.setListeningPort(sharedPort);
+  manageServer.setListeningPort(sharedPort);
+
+  const handles: ProxyHandle[] = [manageServer];
   if (config.reverse?.length) {
     const reverse = await new ReverseProxy({
       port: 0,
@@ -168,14 +221,18 @@ async function start(flags: CliFlags): Promise<void> {
   }
 
   await writePid(process.pid);
-  console.log(`${PRODUCT_NAME} proxy listening on ${flags.host || '0.0.0.0'}:${proxy.listeningPort}`);
-  console.log(`${PRODUCT_NAME} console: http://127.0.0.1:${manage.listeningPort}/`);
+  console.log(`${PRODUCT_NAME} listening on ${flags.host || '0.0.0.0'}:${proxy.listeningPort} (proxy + console)`);
+  console.log(`${PRODUCT_NAME} console: http://127.0.0.1:${proxy.listeningPort}/`);
   console.log(`pid file: ${pidPath()}`);
 
   const shutdown = async () => {
     await removePid();
-    await Promise.all(handles.map((handle) => handle.close().catch(() => undefined)));
-    await proxy.close().catch(() => undefined);
+    for (const socket of sharedSockets) socket.destroy();
+    await Promise.all([
+      new Promise<void>((resolve) => sharedServer.close(() => resolve())),
+      ...handles.map((handle) => handle.close().catch(() => undefined)),
+      proxy.close().catch(() => undefined)
+    ]);
     process.exit(0);
   };
   process.once('SIGINT', () => void shutdown());
@@ -202,8 +259,8 @@ async function status(): Promise<void> {
     return;
   }
   console.log(`${PRODUCT_NAME} is running (pid=${pid})`);
-  console.log(`proxy port: ${config.port}, console port: ${config.managePort}`);
-  console.log(`console: http://127.0.0.1:${config.managePort}/`);
+  console.log(`proxy + console port: ${config.port}`);
+  console.log(`console: http://127.0.0.1:${config.port}/`);
 }
 
 async function caCommand(): Promise<void> {
@@ -277,7 +334,8 @@ function help(): void {
   console.log(`${PRODUCT_NAME} - rule-driven network debugger
 
 Usage:
-  jproxy start [--port 8899] [--manage-port 8900] [--socks-port 1080] [--no-mitm] [--daemon]
+  jproxy start [--port 9981] [--socks-port 1080] [--no-mitm] [--daemon]
+    # 代理与控制台共用 --port；--manage-port 仅兼容旧配置，已忽略
   jproxy stop
   jproxy restart
   jproxy status

@@ -1,9 +1,9 @@
 /** 项目常量 @module core/constants */
 
 export const PRODUCT_NAME = 'jproxy';
-export const DEFAULT_PROXY_PORT = 8899;
-export const DEFAULT_MITM_PORT = 8899;
-export const DEFAULT_MANAGE_PORT = 8900;
+export const DEFAULT_PROXY_PORT = 9981;
+export const DEFAULT_MITM_PORT = 9981;
+export const DEFAULT_MANAGE_PORT = 9982;
 export const DEFAULT_CA_DIR_NAME = '.jproxy';
 export const DEFAULT_CONFIG_NAME = 'rules.txt';
 export const DEFAULT_VALUES_NAME = 'values.json';

@@ -1,8 +1,35 @@
 import http from 'node:http';
+import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import os from 'node:os';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { CaptureStore, ManageServer, RuleEngine, toHar, validateRules, testPattern, extractValueRefs } from '../src/index';
+import { CaptureStore, ForwardProxy, ManageServer, RuleEngine, toHar, validateRules, testPattern, extractValueRefs } from '../src/index';
+import { isLoopbackAddress, isManageRequest } from '../src/cli';
 import type { RequestContext } from '../src/types';
+
+/** 以正向代理方式发请求：连到 proxyPort，请求行使用绝对 URL。 */
+function requestViaProxy(
+  proxyPort: number,
+  absoluteUrl: string,
+  headers: Record<string, string> = {}
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: proxyPort,
+      method: 'GET',
+      path: absoluteUrl,
+      headers
+    });
+    req.on('response', (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
 
 function fakeCapture(id: string, overrides: Partial<RequestContext> = {}): RequestContext {
   return {
@@ -123,7 +150,7 @@ describe('ManageServer', () => {
       onRulesChanged: (raw, values) => {
         saved.push({ raw, values });
       },
-      getStatus: () => ({ port: 8899, managePort: 8900, pid: 1, rulesFile: '/tmp/rules.txt' })
+      getStatus: () => ({ port: 9981, managePort: 9981, pid: 1, rulesFile: '/tmp/rules.txt' })
     }).listen();
     base = `http://127.0.0.1:${server.listeningPort}`;
   });
@@ -143,7 +170,7 @@ describe('ManageServer', () => {
 
   it('GET /api/status 汇总状态', async () => {
     const status = await json('/api/status');
-    expect(status).toMatchObject({ port: 8899, managePort: 8900, rules: 1, captures: 2, rulesFile: '/tmp/rules.txt' });
+    expect(status).toMatchObject({ port: 9981, managePort: 9981, rules: 1, captures: 2, rulesFile: '/tmp/rules.txt' });
   });
 
   it('GET /api/rules 带校验结果；PUT 非法规则返回 422 且不生效', async () => {
@@ -232,7 +259,7 @@ describe('ManageServer', () => {
   });
 
   it('POST /api/system-proxy 未提供 action 时返回 501', async () => {
-    const res = await fetch(base + '/api/system-proxy', { method: 'POST', body: JSON.stringify({ address: '127.0.0.1:8899' }) });
+    const res = await fetch(base + '/api/system-proxy', { method: 'POST', body: JSON.stringify({ address: '127.0.0.1:9981' }) });
     expect(res.status).toBe(501);
   });
 
@@ -255,5 +282,119 @@ describe('CaptureStore', () => {
     expect(store.size).toBe(1);
     store.clear();
     expect(store.size).toBe(0);
+  });
+});
+
+describe('共享监听路由', () => {
+  const requestWithUrl = (url: string) => ({ url, headers: { host: 'localhost' } }) as IncomingMessage;
+
+  it('只把 origin-form 的固定路径交给管理端', () => {
+    expect(isManageRequest(requestWithUrl('/'))).toBe(true);
+    expect(isManageRequest(requestWithUrl('/index.html'))).toBe(true);
+    expect(isManageRequest(requestWithUrl('/api/status?verbose=1'))).toBe(true);
+    expect(isManageRequest(requestWithUrl('/api/rules/validate'))).toBe(true);
+    expect(isManageRequest(requestWithUrl('http://example.com/api/status'))).toBe(false);
+    expect(isManageRequest(requestWithUrl('https://example.com/api/status'))).toBe(false);
+    expect(isManageRequest(requestWithUrl('/target'))).toBe(false);
+  });
+
+  it('管理端来源只认本机地址', () => {
+    expect(isLoopbackAddress('127.0.0.1')).toBe(true);
+    expect(isLoopbackAddress('::ffff:127.0.0.1')).toBe(true);
+    expect(isLoopbackAddress('::1')).toBe(true);
+    expect(isLoopbackAddress('192.168.1.10')).toBe(false);
+    expect(isLoopbackAddress(undefined)).toBe(false);
+  });
+});
+
+describe('共享监听端到端', () => {
+  let target: http.Server;
+  let shared: http.Server;
+  let proxy: ForwardProxy;
+  let manage: ManageServer;
+  let sharedPort = 0;
+  let lanAddress: string | undefined;
+
+  beforeAll(async () => {
+    target = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(`target:${req.url}`);
+    });
+    await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
+    const targetPort = (target.address() as AddressInfo).port;
+
+    proxy = new ForwardProxy({ port: 0, mitm: false, rules: `*  resHeaders://{"x-jproxy":"1"}` });
+    await proxy.init();
+    manage = new ManageServer({
+      port: 0,
+      engine: proxy.engine,
+      captures: new CaptureStore(),
+      getStatus: () => ({ port: sharedPort, managePort: sharedPort })
+    });
+
+    shared = http.createServer();
+    proxy.attach(
+      shared,
+      (req, res) => {
+        if (!isLoopbackAddress(req.socket.remoteAddress)) {
+          req.resume();
+          res.writeHead(403, { connection: 'close' });
+          res.end('loopback-only');
+          return;
+        }
+        void manage.handle(req, res);
+      },
+      isManageRequest
+    );
+    await new Promise<void>((resolve) => shared.listen(0, '0.0.0.0', resolve));
+    sharedPort = (shared.address() as AddressInfo).port;
+    proxy.setListeningPort(sharedPort);
+    manage.setListeningPort(sharedPort);
+
+    lanAddress = Object.values(os.networkInterfaces())
+      .flat()
+      .find((iface) => iface && iface.family === 'IPv4' && !iface.internal)?.address;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => shared.close(() => resolve()));
+    await manage.close();
+    await proxy.close();
+    await new Promise<void>((resolve) => target.close(() => resolve()));
+  });
+
+  it('同一端口同时提供控制台页面与状态 API', async () => {
+    const page = await fetch(`http://127.0.0.1:${sharedPort}/`);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('jProxy');
+    const status = await (await fetch(`http://127.0.0.1:${sharedPort}/api/status`)).json();
+    expect(status).toMatchObject({ port: sharedPort, managePort: sharedPort });
+  });
+
+  it('绝对 URL 的代理请求（含 /api 路径）不会被管理端截获', async () => {
+    const targetPort = (target.address() as AddressInfo).port;
+    const res = await requestViaProxy(sharedPort, `http://127.0.0.1:${targetPort}/api/status`);
+    expect(res.status).toBe(200);
+    expect(res.headers['x-jproxy']).toBe('1');
+    expect(res.body).toBe('target:/api/status');
+  });
+
+  it('OPTIONS /api/* 与其他方法一样受 loopback 限制', async () => {
+    if (!lanAddress) return;
+    const res = await fetch(`http://${lanAddress}:${sharedPort}/api/rules`, { method: 'OPTIONS' });
+    expect(res.status).toBe(403);
+    expect(res.headers.get('connection')).toBe('close');
+  });
+
+  it('局域网来源访问管理端返回 403，代理转发不受影响', async () => {
+    if (!lanAddress) return;
+    const denied = await fetch(`http://${lanAddress}:${sharedPort}/api/status`);
+    expect(denied.status).toBe(403);
+    expect(await denied.text()).toContain('loopback-only');
+
+    const targetPort = (target.address() as AddressInfo).port;
+    const res = await requestViaProxy(sharedPort, `http://127.0.0.1:${targetPort}/probe`);
+    expect(res.status).toBe(200);
+    expect(res.body).toBe('target:/probe');
   });
 });
