@@ -1,0 +1,134 @@
+{
+  "name": "vscode-jproxy",
+  "displayName": "jProxy - Network Debugger",
+  "description": "Rule-driven HTTP/HTTPS/WebSocket debugging proxy powered by jproxy",
+  "version": "0.1.0",
+  "publisher": "jproxy",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jiamao/jproxy.git",
+    "directory": "vscode"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Other",
+    "Debuggers"
+  ],
+  "main": "./dist/extension.js",
+  "keywords": [
+    "proxy",
+    "mitm",
+    "http",
+    "websocket",
+    "debug"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "jProxy",
+      "properties": {
+        "jproxy.proxyPort": {
+          "type": "number",
+          "default": 8899,
+          "description": "Port for the HTTP/HTTPS forward proxy"
+        },
+        "jproxy.mitm": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable HTTPS interception (requires trusting the jproxy CA)"
+        },
+        "jproxy.rulesFile": {
+          "type": "string",
+          "default": "",
+          "description": "Custom rules file path (empty = .jproxy/rules.txt in the workspace)"
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "jproxy.startProxy",
+        "title": "jProxy: Start Proxy",
+        "icon": "$(play)"
+      },
+      {
+        "command": "jproxy.stopProxy",
+        "title": "jProxy: Stop Proxy",
+        "icon": "$(stop)"
+      },
+      {
+        "command": "jproxy.restartProxy",
+        "title": "jProxy: Restart Proxy"
+      },
+      {
+        "command": "jproxy.showDashboard",
+        "title": "jProxy: Show Dashboard",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "jproxy.openRules",
+        "title": "jProxy: Open Rules File"
+      },
+      {
+        "command": "jproxy.installCa",
+        "title": "jProxy: Show CA Install Instructions"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "jproxy.showDashboard",
+          "when": "view == jproxy.captures",
+          "group": "navigation@0"
+        },
+        {
+          "command": "jproxy.startProxy",
+          "when": "view == jproxy.captures",
+          "group": "navigation@1"
+        },
+        {
+          "command": "jproxy.stopProxy",
+          "when": "view == jproxy.captures",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "jproxy",
+          "title": "jProxy",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "jproxy": [
+        {
+          "id": "jproxy.captures",
+          "name": "Captures"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "node esbuild.js --production",
+    "compile": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "dev": "node esbuild.js --watch",
+    "type-check": "tsc --noEmit -p tsconfig.json",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "node-forge": "^1.3.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/vscode": "1.75.0",
+    "@vscode/vsce": "^4.0.0",
+    "esbuild": "^0.23.1",
+    "typescript": "^5.9.3"
+  }
+}

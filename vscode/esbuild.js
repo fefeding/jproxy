@@ -1,0 +1,58 @@
+// 把扩展宿主与 Webview 两个产物都从仓库上层 ../src 直接编译进扩展包。
+// Webview 保持单文件 IIFE + 内联 <script>，避免 VSCode 派宿主对 type=module / 动态 import 的 CSP 兼容问题。
+const esbuild = require('esbuild');
+const path = require('path');
+const fs = require('fs');
+
+const ROOT = path.resolve(__dirname, '..');
+const watch = process.argv.includes('--watch');
+const production = process.argv.includes('--production');
+
+const alias = {
+  '@jproxy/core': path.resolve(ROOT, 'src/index.ts')
+};
+
+const base = {
+  bundle: true,
+  sourcemap: !production,
+  minify: production,
+  logLevel: 'info',
+  legalComments: 'none',
+  alias,
+  nodePaths: [path.join(__dirname, 'node_modules'), path.join(ROOT, 'node_modules')]
+};
+
+async function main() {
+  const ext = await esbuild.context({
+    ...base,
+    entryPoints: [path.join(__dirname, 'src/extension.ts')],
+    outfile: path.join(__dirname, 'dist/extension.js'),
+    external: ['vscode'],
+    format: 'cjs',
+    platform: 'node',
+    target: 'node16'
+  });
+  const web = await esbuild.context({
+    ...base,
+    entryPoints: [path.join(__dirname, 'src/webview/main.ts')],
+    outfile: path.join(__dirname, 'dist/webview.js'),
+    format: 'iife',
+    platform: 'browser',
+    target: 'es2020'
+  });
+  if (watch) {
+    await Promise.all([ext.watch(), web.watch()]);
+    console.log('[esbuild] watching… 按 F5 启动扩展开发宿主；改代码后在宿主窗口按 Cmd/Ctrl+R 刷新。');
+    return;
+  }
+  await Promise.all([ext.rebuild(), web.rebuild()]);
+  await ext.dispose();
+  await web.dispose();
+  if (!fs.existsSync(path.join(__dirname, 'dist'))) fs.mkdirSync(path.join(__dirname, 'dist'));
+  console.log('[esbuild] build complete.');
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

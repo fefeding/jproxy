@@ -1,0 +1,79 @@
+{
+  "name": "jproxy",
+  "version": "0.1.0",
+  "description": "基于规则的可扩展网络调试代理：HTTP/HTTPS/HTTP2/WebSocket/TCP 抓包与改写，支持正向代理、SOCKS5 与反向代理，可作为 npm 模块或 VS Code 插件使用",
+  "main": "./dist/jproxy.cjs",
+  "module": "./dist/jproxy.esm.js",
+  "types": "./dist/index.d.ts",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/jproxy.esm.js",
+      "require": "./dist/jproxy.cjs"
+    }
+  },
+  "bin": {
+    "jproxy": "./bin/jproxy.js"
+  },
+  "homepage": "https://github.com/jiamao/jproxy#readme",
+  "bugs": {
+    "url": "https://github.com/jiamao/jproxy/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jiamao/jproxy.git"
+  },
+  "scripts": {
+    "build": "rimraf dist && rollup -c rollup.config.mjs",
+    "type-check": "tsc --noEmit --skipLibCheck",
+    "test": "vitest",
+    "test:run": "vitest run --no-cache",
+    "dev": "npm run build && node bin/jproxy.js start",
+    "start": "node bin/jproxy.js start",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "proxy",
+    "http-proxy",
+    "https-proxy",
+    "mitm",
+    "reverse-proxy",
+    "socks5",
+    "websocket",
+    "debug"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "node-forge": "^1.3.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@rollup/plugin-commonjs": "^25.0.8",
+    "@rollup/plugin-node-resolve": "^15.3.1",
+    "@rollup/plugin-typescript": "^11.1.6",
+    "@types/node": "^20.19.43",
+    "@types/node-forge": "^1.3.11",
+    "@types/ws": "^8.5.13",
+    "@vitest/coverage-v8": "^1.6.1",
+    "rimraf": "^5.0.10",
+    "rollup": "^4.63.5",
+    "rollup-plugin-dts": "^6.5.1",
+    "tslib": "^2.8.1",
+    "typescript": "^5.9.3",
+    "vitest": "^1.6.1"
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=8.0.0"
+  },
+  "files": [
+    "dist/*.js",
+    "dist/*.cjs",
+    "dist/*.d.ts",
+    "bin/*",
+    "README.md",
+    "LICENSE"
+  ]
+}
