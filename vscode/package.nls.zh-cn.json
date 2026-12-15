@@ -12,5 +12,5 @@
   "command.openRules": "jProxy: 打开规则文件",
   "command.installCa": "jProxy: 查看 CA 安装说明",
   "viewContainer.title": "jProxy",
-  "view.captures": "抓包"
+  "view.captures": "jProxy"
 }

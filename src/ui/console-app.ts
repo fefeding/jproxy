@@ -93,6 +93,7 @@ export interface ConsoleTransport {
   clearCaptures(): Promise<void>;
   exportHar(query: string): Promise<Blob>;
   setSystemProxy?(address: string | null): Promise<void>;
+  installCa?(): Promise<void>;
 }
 
 export function createFetchTransport(): ConsoleTransport {
@@ -192,7 +193,7 @@ export interface ConsoleAppOptions {
 }
 
 export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { destroy(): void } {
-  const { transport } = options;
+  const { transport, compact } = options;
   let view: ViewName = 'rules';
   let operators: OperatorRef[] = [];
   let rulesRaw = '';
@@ -205,7 +206,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
   root.innerHTML = '';
-  const app = el('div', 'app');
+  const app = el('div', compact ? 'app compact' : 'app');
   root.appendChild(app);
 
   // ───── 顶栏 ─────
@@ -217,14 +218,20 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   proxyPill.append(el('span', 'dot'), el('span', undefined, t('topbar.proxy')));
   const capturePill = el('span', 'pill');
   capturePill.append(el('span', 'dot'), el('span', undefined, t('topbar.captures', { n: 0 })));
+  const caBtn = el('button', 'btn sm top-tool', t('topbar.installCa')) as HTMLButtonElement;
+  caBtn.style.display = transport.installCa ? '' : 'none';
+  caBtn.title = t('topbar.installCa');
+  caBtn.addEventListener('click', () => { if (transport.installCa) void transport.installCa(); });
   const langBtn = el('button', 'btn sm top-tool') as HTMLButtonElement;
   langBtn.addEventListener('click', () => toggleLocale());
   const themeBtn = el('button', 'btn sm top-tool') as HTMLButtonElement;
   themeBtn.addEventListener('click', () => toggleMode());
-  topbar.append(brand, spacer, capturePill, proxyPill, langBtn, themeBtn);
+  topbar.append(brand, spacer, capturePill, proxyPill, caBtn, langBtn, themeBtn);
   app.appendChild(topbar);
 
   function syncTools(): void {
+    caBtn.textContent = t('topbar.installCa');
+    caBtn.title = t('topbar.installCa');
     langBtn.textContent = LOCALE_LABELS[getLocale()];
     langBtn.title = hasExplicitLocale() ? t('common.language') : t('common.followSystem');
     const mode = getMode();
@@ -768,6 +775,26 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     }
   }
 
+  async function selectCapture(id: string): Promise<void> {
+    selectedId = id;
+    currentDetail = undefined;
+    detailTab = 'general';
+    renderCaptureTable();
+    renderDetail();
+    await refreshCaptures();
+    renderCaptureTable();
+    renderDetail();
+    void loadDetail(id);
+  }
+
+  const onNavigate = (event: Event): void => {
+    const detail = (event as CustomEvent<{ view: ViewName; captureId?: string }>).detail;
+    if (!detail || !views.has(detail.view)) return;
+    switchView(detail.view);
+    if (detail.captureId) void selectCapture(detail.captureId);
+  };
+  window.addEventListener('jproxy:navigate', onNavigate);
+
   // ───── 插件 ─────
   const pluginsView = views.get('plugins')!;
   pluginsView.appendChild(head('plugins.title', 'plugins.subtitle'));
@@ -958,6 +985,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       unwatchTheme();
       unwatchSystemTheme();
       unwatchSystemLocale();
+      window.removeEventListener('jproxy:navigate', onNavigate);
       editor?.destroy();
       root.innerHTML = '';
     }

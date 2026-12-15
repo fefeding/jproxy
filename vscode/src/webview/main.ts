@@ -7,7 +7,6 @@ import type { HostMessage, HostRequest, WebviewMessage } from '../protocol';
 
 declare function acquireVsCodeApi(): {
   postMessage(message: WebviewMessage): void;
-  onDidReceiveMessage(callback: (message: HostMessage) => void): void;
 };
 
 const api = acquireVsCodeApi();
@@ -48,7 +47,9 @@ type ResultOf<M extends HostRequest['method']> = M extends 'getStatus'
                   ? CaptureDetail
                   : M extends 'exportHar'
                     ? string
-                    : unknown;
+                    : M extends 'installCa'
+                      ? void
+                      : unknown;
 
 function call<M extends HostRequest['method']>(request: ArgsOf<M>): Promise<ResultOf<M>> {
   const id = nextId++;
@@ -58,8 +59,21 @@ function call<M extends HostRequest['method']>(request: ArgsOf<M>): Promise<Resu
   });
 }
 
-api.onDidReceiveMessage((message) => {
-  if (message.kind === 'push') return;
+window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
+  const message = event.data;
+  if (!message || typeof message !== 'object' || !('kind' in message)) return;
+  if (message.kind === 'push') {
+    if (message.type === 'navigate') {
+      window.dispatchEvent(new CustomEvent('jproxy:navigate', {
+        detail: { view: message.view, captureId: message.captureId }
+      }));
+    } else if (message.type === 'status') {
+      window.dispatchEvent(new CustomEvent('jproxy:status', {
+        detail: { running: message.running, port: message.port }
+      }));
+    }
+    return;
+  }
   const entry = pending.get(message.id);
   if (!entry) return;
   pending.delete(message.id);
@@ -90,7 +104,8 @@ const transport: ConsoleTransport = {
   exportHar: async (query) => {
     const text = await call({ method: 'exportHar', query });
     return new Blob([text], { type: 'application/json' });
-  }
+  },
+  installCa: () => call({ method: 'installCa' })
 };
 
 const root = document.getElementById('root')!;
@@ -110,21 +125,34 @@ if (topbar) {
   const updateToggleLabel = () => {
     toggle.textContent = running ? t('topbar.stopProxy') : t('topbar.startProxy');
   };
+  const applyStatus = (status: { running?: boolean; port?: number }): void => {
+    running = typeof status.running === 'boolean' ? status.running : Number(status.port || 0) > 0;
+    updateToggleLabel();
+  };
+  window.addEventListener('jproxy:status', (event) => {
+    applyStatus((event as CustomEvent<{ running?: boolean; port?: number }>).detail);
+  });
   const syncToggle = async () => {
     const status = await call({ method: 'getStatus' });
-    running = !!status.port;
-    updateToggleLabel();
+    applyStatus(status as { running?: boolean; port?: number });
   };
   updateToggleLabel();
   subscribeLocale(updateToggleLabel);
   toggle.addEventListener('click', () => {
     toggle.disabled = true;
     call({ method: 'getStatus' })
-      .then((status) => call({ method: status.port ? 'stopProxy' : 'startProxy' }))
+      .then((status) => {
+        const active = status as { running?: boolean; port?: number };
+        const isRunning = typeof active.running === 'boolean' ? active.running : Number(active.port || 0) > 0;
+        return call({ method: isRunning ? 'stopProxy' : 'startProxy' });
+      })
       .then(syncToggle)
       .catch(() => undefined)
       .finally(() => (toggle.disabled = false));
   });
   topbar.insertBefore(toggle, topbar.querySelector('.pill'));
+  window.addEventListener('focus', () => void syncToggle());
   void syncToggle();
 }
+
+api.postMessage({ kind: 'ready' });

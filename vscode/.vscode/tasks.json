@@ -2,8 +2,34 @@
   "version": "2.0.0",
   "tasks": [
     {
+      "label": "build: extension",
+      "type": "npm",
+      "script": "compile",
+      "problemMatcher": {
+        "owner": "esbuild",
+        "fileLocation": ["relative", "${workspaceFolder}"],
+        "pattern": {
+          "regexp": "^(.*):(\\d+):(\\d+):\\s+(.*)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "message": 4
+        }
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "watch: extension",
       "type": "npm",
       "script": "watch",
+      "isBackground": true,
       "problemMatcher": {
         "owner": "esbuild",
         "fileLocation": ["relative", "${workspaceFolder}"],
@@ -17,12 +43,25 @@
         "background": {
           "activeOnStart": true,
           "beginsPattern": "\\[esbuild\\] watching",
-          "endsPattern": "\\[esbuild\\] build complete"
+          "endsPattern": "\\[esbuild\\] ready"
         }
       },
-      "isBackground": true,
-      "presentation": { "reveal": "never" },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
       "group": "build"
+    },
+    {
+      "label": "type-check",
+      "type": "npm",
+      "script": "type-check",
+      "problemMatcher": "$tsc",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared"
+      },
+      "group": "test"
     }
   ]
 }

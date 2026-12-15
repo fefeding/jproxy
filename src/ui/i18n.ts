@@ -36,7 +36,8 @@ const zhCN = {
     captures: '抓包 {{n}}',
     disconnected: '无法连接',
     startProxy: '启动代理',
-    stopProxy: '停止代理'
+    stopProxy: '停止代理',
+    installCa: '安装 CA'
   },
   sidebar: { rulesFile: '规则文件', save: '保存', comment: '注释' },
   overview: {
@@ -158,13 +159,19 @@ const zhCN = {
     matchedRules: '命中规则：{{rules}}',
     none: '无',
     openPanel: '打开面板',
+    openDashboard: '打开控制台',
     statusRunning: '$(radio-tower) jProxy :{{port}}',
     statusStopped: '$(radio-tower) jProxy 已停止',
     runningTooltip: 'jProxy 正在运行（点击打开面板）',
     stoppedTooltip: 'jProxy 未运行（点击打开面板）',
     startFailed: 'jProxy 启动失败：{{message}}',
     rulesNotSaved: '规则存在错误，未保存',
-    bundleMissing: 'jProxy webview bundle 缺失，请先运行 npm run compile'
+    bundleMissing: 'jProxy webview bundle 缺失，请先运行 npm run compile',
+    statusRunningLabel: 'jProxy 正在运行 · {{port}}',
+    statusStoppedLabel: 'jProxy 未运行',
+    capturesSection: '抓包（{{n}}）',
+    noCaptures: '暂无抓包记录',
+    noCapturesHint: '启动代理并设置系统代理后访问任意网页'
   }
 };
 
@@ -189,7 +196,8 @@ const enUS: typeof zhCN = {
     captures: 'Captures {{n}}',
     disconnected: 'Disconnected',
     startProxy: 'Start proxy',
-    stopProxy: 'Stop proxy'
+    stopProxy: 'Stop proxy',
+    installCa: 'Install CA'
   },
   sidebar: { rulesFile: 'Rules file', save: 'Save', comment: 'Comment' },
   overview: {
@@ -311,13 +319,19 @@ const enUS: typeof zhCN = {
     matchedRules: 'Matched rules: {{rules}}',
     none: 'none',
     openPanel: 'Open panel',
+    openDashboard: 'Open dashboard',
     statusRunning: '$(radio-tower) jProxy :{{port}}',
     statusStopped: '$(radio-tower) jProxy stopped',
     runningTooltip: 'jProxy is running (click to open panel)',
     stoppedTooltip: 'jProxy is stopped (click to open panel)',
     startFailed: 'Failed to start jProxy: {{message}}',
     rulesNotSaved: 'Rules contain errors and were not saved',
-    bundleMissing: 'jProxy webview bundle is missing; run npm run compile first'
+    bundleMissing: 'jProxy webview bundle is missing; run npm run compile first',
+    statusRunningLabel: 'jProxy running · {{port}}',
+    statusStoppedLabel: 'jProxy stopped',
+    capturesSection: 'Captures ({{n}})',
+    noCaptures: 'No captures yet',
+    noCapturesHint: 'Start the proxy, set the system proxy, then visit any page'
   }
 };
 

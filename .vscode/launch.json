@@ -1,0 +1,31 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug jProxy Extension (watch)",
+      "type": "extensionHost",
+      "request": "launch",
+      "cwd": "${workspaceFolder}/vscode",
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}/vscode"],
+      "outFiles": ["${workspaceFolder}/vscode/dist/**/*.js"],
+      "sourceMaps": true,
+      "debugWebviews": true,
+      "internalConsoleOptions": "openOnSessionStart",
+      "skipFiles": ["<node_internals>/**"],
+      "preLaunchTask": "watch: extension"
+    },
+    {
+      "name": "Debug jProxy Extension (compile once)",
+      "type": "extensionHost",
+      "request": "launch",
+      "cwd": "${workspaceFolder}/vscode",
+      "args": ["--extensionDevelopmentPath=${workspaceFolder}/vscode"],
+      "outFiles": ["${workspaceFolder}/vscode/dist/**/*.js"],
+      "sourceMaps": true,
+      "debugWebviews": true,
+      "internalConsoleOptions": "openOnSessionStart",
+      "skipFiles": ["<node_internals>/**"],
+      "preLaunchTask": "build: extension"
+    }
+  ]
+}

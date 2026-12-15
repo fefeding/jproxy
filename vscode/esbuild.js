@@ -46,6 +46,7 @@ async function main() {
   if (watch) {
     await Promise.all([ext.watch(), web.watch()]);
     console.log('[esbuild] watching… 按 F5 启动扩展开发宿主；改代码后在宿主窗口按 Cmd/Ctrl+R 刷新。');
+    console.log('[esbuild] ready');
     return;
   }
   await Promise.all([ext.rebuild(), web.rebuild()]);

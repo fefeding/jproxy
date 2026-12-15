@@ -19,7 +19,8 @@ export type HostRequest =
   | { id: number; method: 'clearCaptures' }
   | { id: number; method: 'exportHar'; query: string }
   | { id: number; method: 'startProxy' }
-  | { id: number; method: 'stopProxy' };
+  | { id: number; method: 'stopProxy' }
+  | { id: number; method: 'installCa' };
 
 /** Webview → 宿主：界面语言变化通知（宿主状态栏/树视图跟随） */
 export type WebviewLocale = { kind: 'locale'; locale: 'zh-CN' | 'en-US' };
@@ -29,13 +30,25 @@ export type HostResponse =
   | { kind: 'response'; id: number; ok: true; result: unknown }
   | { kind: 'response'; id: number; ok: false; error: string; validation?: RuleValidation };
 
+export type ConsoleView = 'overview' | 'rules' | 'captures' | 'plugins' | 'docs';
+
+export interface NavigateRequest {
+  view: ConsoleView;
+  captureId?: string;
+}
+
 /** 宿主 → Webview 推送 */
 export type HostPush =
   | { kind: 'push'; type: 'notice'; message: string }
-  | { kind: 'push'; type: 'captures'; items: CaptureSummary[] };
+  | { kind: 'push'; type: 'captures'; items: CaptureSummary[] }
+  | ({ kind: 'push'; type: 'navigate' } & NavigateRequest)
+  | ({ kind: 'push'; type: 'status' } & HostStatus);
+
+/** Webview 初始化完成，宿主可安全推送导航状态 */
+export type WebviewReady = { kind: 'ready' };
 
 /** Webview → 宿主 */
-export type WebviewMessage = HostRequest | WebviewLocale;
+export type WebviewMessage = HostRequest | WebviewLocale | WebviewReady;
 
 /** 宿主 → Webview */
 export type HostMessage = HostResponse | HostPush;
@@ -80,7 +93,8 @@ export type HostPluginsPayload = Array<{
 declare global {
   function acquireVsCodeApi(): {
     postMessage(message: WebviewMessage): void;
-    onDidReceiveMessage(callback: (message: HostMessage) => void): void;
+    getState(): unknown;
+    setState(state: unknown): void;
   };
 }
 
