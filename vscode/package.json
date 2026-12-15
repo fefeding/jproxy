@@ -2,12 +2,12 @@
   "name": "vscode-jproxy",
   "displayName": "jProxy - Network Debugger",
   "description": "Rule-driven HTTP/HTTPS/WebSocket debugging proxy powered by @fefeding/jproxy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "fefeding",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jiamao/jproxy.git",
+    "url": "https://github.com/fefeding/jproxy.git",
     "directory": "vscode"
   },
   "engines": {
