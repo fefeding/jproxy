@@ -3,7 +3,7 @@
   "displayName": "jProxy - Network Debugger",
   "description": "Rule-driven HTTP/HTTPS/WebSocket debugging proxy powered by @fefeding/jproxy",
   "version": "0.1.0",
-  "publisher": "jproxy",
+  "publisher": "fefeding",
   "license": "MIT",
   "repository": {
     "type": "git",
