@@ -1,78 +1,94 @@
 {
   "name": "vscode-jproxy",
-  "displayName": "jProxy - Network Debugger",
-  "description": "Rule-driven HTTP/HTTPS/WebSocket debugging proxy powered by @fefeding/jproxy",
-  "version": "0.1.1",
+  "displayName": "%displayName%",
+  "description": "%description%",
+  "version": "0.1.2",
   "publisher": "fefeding",
   "license": "MIT",
+  "icon": "media/icon.png",
+  "homepage": "https://github.com/fefeding/jproxy#readme",
+  "bugs": {
+    "url": "https://github.com/fefeding/jproxy/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/fefeding/jproxy.git",
     "directory": "vscode"
   },
+  "galleryBanner": {
+    "color": "#0b0f17",
+    "theme": "dark"
+  },
+  "preview": false,
   "engines": {
     "vscode": "^1.75.0"
   },
   "categories": [
-    "Other",
-    "Debuggers"
+    "Debuggers",
+    "Testing",
+    "Other"
   ],
   "main": "./dist/extension.js",
   "keywords": [
     "proxy",
     "mitm",
     "http",
+    "https",
     "websocket",
-    "debug"
+    "reverse proxy",
+    "socks5",
+    "packet capture",
+    "mock",
+    "network debugger"
   ],
   "contributes": {
     "configuration": {
-      "title": "jProxy",
+      "title": "%config.title%",
       "properties": {
         "jproxy.proxyPort": {
           "type": "number",
           "default": 9981,
-          "description": "Port for the HTTP/HTTPS forward proxy"
+          "description": "%config.proxyPort%"
         },
         "jproxy.mitm": {
           "type": "boolean",
           "default": true,
-          "description": "Enable HTTPS interception (requires trusting the jproxy CA)"
+          "description": "%config.mitm%"
         },
         "jproxy.rulesFile": {
           "type": "string",
           "default": "",
-          "description": "Custom rules file path (empty = .jproxy/rules.txt in the workspace)"
+          "description": "%config.rulesFile%"
         }
       }
     },
     "commands": [
       {
         "command": "jproxy.startProxy",
-        "title": "jProxy: Start Proxy",
+        "title": "%command.startProxy%",
         "icon": "$(play)"
       },
       {
         "command": "jproxy.stopProxy",
-        "title": "jProxy: Stop Proxy",
+        "title": "%command.stopProxy%",
         "icon": "$(stop)"
       },
       {
         "command": "jproxy.restartProxy",
-        "title": "jProxy: Restart Proxy"
+        "title": "%command.restartProxy%"
       },
       {
         "command": "jproxy.showDashboard",
-        "title": "jProxy: Show Dashboard",
+        "title": "%command.showDashboard%",
         "icon": "$(graph)"
       },
       {
         "command": "jproxy.openRules",
-        "title": "jProxy: Open Rules File"
+        "title": "%command.openRules%"
       },
       {
         "command": "jproxy.installCa",
-        "title": "jProxy: Show CA Install Instructions"
+        "title": "%command.installCa%"
       }
     ],
     "menus": {
@@ -98,7 +114,7 @@
       "activitybar": [
         {
           "id": "jproxy",
-          "title": "jProxy",
+          "title": "%viewContainer.title%",
           "icon": "media/icon.svg"
         }
       ]
@@ -107,7 +123,7 @@
       "jproxy": [
         {
           "id": "jproxy.captures",
-          "name": "Captures"
+          "name": "%view.captures%"
         }
       ]
     }

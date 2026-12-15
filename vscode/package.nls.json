@@ -1,0 +1,16 @@
+{
+  "displayName": "jProxy - Network Debugger",
+  "description": "Rule-driven HTTP/HTTPS/WebSocket debugging proxy and capture tool. Edit rules, inspect traffic and mock responses inside VS Code.",
+  "config.title": "jProxy",
+  "config.proxyPort": "Port for the HTTP/HTTPS forward proxy and console",
+  "config.mitm": "Enable HTTPS interception (requires trusting the jProxy CA)",
+  "config.rulesFile": "Custom rules file path (empty = .jproxy/rules.txt in the workspace)",
+  "command.startProxy": "jProxy: Start Proxy",
+  "command.stopProxy": "jProxy: Stop Proxy",
+  "command.restartProxy": "jProxy: Restart Proxy",
+  "command.showDashboard": "jProxy: Show Dashboard",
+  "command.openRules": "jProxy: Open Rules File",
+  "command.installCa": "jProxy: Show CA Install Instructions",
+  "viewContainer.title": "jProxy",
+  "view.captures": "Captures"
+}

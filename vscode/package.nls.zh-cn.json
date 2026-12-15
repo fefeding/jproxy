@@ -1,0 +1,16 @@
+{
+  "displayName": "jProxy - 网络调试代理",
+  "description": "基于规则的 HTTP/HTTPS/WebSocket 调试代理与抓包工具，可在 VS Code 内编辑规则、查看流量并模拟响应。",
+  "config.title": "jProxy",
+  "config.proxyPort": "HTTP/HTTPS 正向代理与控制台端口",
+  "config.mitm": "启用 HTTPS 拦截（需信任 jProxy 根证书）",
+  "config.rulesFile": "自定义规则文件路径（为空时使用工作区 .jproxy/rules.txt）",
+  "command.startProxy": "jProxy: 启动代理",
+  "command.stopProxy": "jProxy: 停止代理",
+  "command.restartProxy": "jProxy: 重启代理",
+  "command.showDashboard": "jProxy: 打开控制台",
+  "command.openRules": "jProxy: 打开规则文件",
+  "command.installCa": "jProxy: 查看 CA 安装说明",
+  "viewContainer.title": "jProxy",
+  "view.captures": "抓包"
+}
