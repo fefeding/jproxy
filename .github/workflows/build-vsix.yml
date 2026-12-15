@@ -44,6 +44,11 @@ jobs:
       - name: Install library dependencies
         run: npm ci --no-audit --no-fund
 
+      # manage.test.ts inlines dist/console.js through consoleHtml(); CI starts with
+      # no dist/, so build the browser bundle before running tests.
+      - name: Build library and console bundle
+        run: npm run build
+
       - name: Type check
         run: npm run type-check
 
