@@ -795,6 +795,11 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   };
   window.addEventListener('jproxy:navigate', onNavigate);
 
+  const onRules = (): void => {
+    void loadRules().then(() => toast(t('rules.reloaded')));
+  };
+  window.addEventListener('jproxy:rules', onRules);
+
   // ───── 插件 ─────
   const pluginsView = views.get('plugins')!;
   pluginsView.appendChild(head('plugins.title', 'plugins.subtitle'));
@@ -986,6 +991,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       unwatchSystemTheme();
       unwatchSystemLocale();
       window.removeEventListener('jproxy:navigate', onNavigate);
+      window.removeEventListener('jproxy:rules', onRules);
       editor?.destroy();
       root.innerHTML = '';
     }

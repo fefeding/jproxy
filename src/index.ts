@@ -15,12 +15,31 @@ export {
   saveConfig,
   loadRules,
   saveRules,
+  atomicWriteFile,
+  watchRulesFile,
   readPid,
   writePid,
   removePid,
   isProcessAlive
 } from './core/config';
-export type { JProxyConfig, StoredRules } from './core/config';
+export type { JProxyConfig, StoredRules, RulesPaths } from './core/config';
+export {
+  instancePath,
+  controlPath,
+  readInstance,
+  writeInstance,
+  acquireInstance,
+  releaseInstance,
+  probePort,
+  resolveInstance,
+  describeInstanceResolution,
+  localInstanceIdentity,
+  writeStopControl,
+  readStopControl,
+  removeStopControl,
+  requestInstanceStop
+} from './core/instance';
+export type { InstanceInfo, InstanceOwner, InstanceResolution, PortStatus, StopControl } from './core/instance';
 export { CaptureStore, captureToJson, captureToSummary } from './core/capture-store';
 export type { CaptureJson, CaptureSummary } from './core/capture-store';
 export { toHar, toHarEntry } from './core/har';

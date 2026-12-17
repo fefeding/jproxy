@@ -67,9 +67,13 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       window.dispatchEvent(new CustomEvent('jproxy:navigate', {
         detail: { view: message.view, captureId: message.captureId }
       }));
+    } else if (message.type === 'rules') {
+      window.dispatchEvent(new CustomEvent('jproxy:rules', {
+        detail: { raw: message.raw, values: message.values, validation: message.validation }
+      }));
     } else if (message.type === 'status') {
       window.dispatchEvent(new CustomEvent('jproxy:status', {
-        detail: { running: message.running, port: message.port }
+        detail: { running: message.running, port: message.port, owner: message.owner, shared: message.shared }
       }));
     }
     return;

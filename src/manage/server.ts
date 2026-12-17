@@ -222,7 +222,7 @@ export class ManageServer implements ProxyHandle {
             matchedRules: ctx.matchedRules.map((rule) => rule.raw),
             reqBodySize: ctx.reqBody?.length ?? 0,
             resBodySize: ctx.resBody?.length ?? 0,
-            mimeType: ctx.resHeaders['content-type'] || ''
+            mimeType: ctx.resHeaders['content-type'] || ctx.reqHeaders['content-type'] || ''
           }));
           return sendJson(res, 200, { total: this.options.captures.size, items: list });
         }

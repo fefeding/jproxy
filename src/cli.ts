@@ -19,8 +19,18 @@ import {
   readPid,
   removePid,
   saveRules,
+  watchRulesFile,
   writePid
 } from './core/config';
+import {
+  acquireInstance,
+  describeInstanceResolution,
+  localInstanceIdentity,
+  readInstance,
+  releaseInstance,
+  requestInstanceStop,
+  resolveInstance
+} from './core/instance';
 import { CaptureStore } from './core/capture-store';
 import { defaultCADir, ensureCA, CertificateManager } from './cert/ca';
 import { ForwardProxy } from './proxy/forward';
@@ -144,6 +154,8 @@ async function start(flags: CliFlags): Promise<void> {
   }
 
   const config = withOverrides(await loadConfig(), flags);
+  const resolution = await resolveInstance(config.port);
+  if (resolution.kind !== 'free') throw new Error(describeInstanceResolution(resolution));
   if (flags.managePort !== undefined && flags.managePort !== config.port) {
     console.log(
       `${PRODUCT_NAME} note: proxy and console share one port; --manage-port ${flags.managePort} is ignored`
@@ -177,7 +189,8 @@ async function start(flags: CliFlags): Promise<void> {
       managePort: manageServer.listeningPort,
       sharedPort: true,
       pid: process.pid,
-      rulesFile: config.rulesFile
+      rulesFile: config.rulesFile,
+      ...localInstanceIdentity('cli', { app: `${PRODUCT_NAME} CLI (${os.hostname()})` })
     }),
     actions: {
       setSystemProxy: async (address) => {
@@ -220,12 +233,30 @@ async function start(flags: CliFlags): Promise<void> {
     log(`socks5 listening on ${socks.listeningPort}`);
   }
 
+  const instance = await acquireInstance({
+    pid: process.pid,
+    port: sharedPort,
+    startedAt: Date.now(),
+    rulesFile: config.rulesFile,
+    ...localInstanceIdentity('cli', { app: `${PRODUCT_NAME} CLI (${os.hostname()})` })
+  });
+  if (instance.pid !== process.pid) {
+    await new Promise<void>((resolve) => sharedServer.close(() => resolve()));
+    throw new Error(describeInstanceResolution({ kind: 'self', info: instance, status: { open: true, jproxy: true } }));
+  }
   await writePid(process.pid);
+  const unwatchRules = watchRulesFile([config.rulesFile, config.valuesFile], () => {
+    void loadRules()
+      .then((stored) => proxy.engine.setRules(stored.raw, stored.values))
+      .catch((err) => log(`规则文件重新加载失败：${(err as Error).message}`));
+  });
   console.log(`${PRODUCT_NAME} listening on ${flags.host || '0.0.0.0'}:${proxy.listeningPort} (proxy + console)`);
   console.log(`${PRODUCT_NAME} console: http://127.0.0.1:${proxy.listeningPort}/`);
   console.log(`pid file: ${pidPath()}`);
 
   const shutdown = async () => {
+    unwatchRules();
+    await releaseInstance(process.pid);
     await removePid();
     for (const socket of sharedSockets) socket.destroy();
     await Promise.all([
@@ -240,27 +271,37 @@ async function start(flags: CliFlags): Promise<void> {
 }
 
 async function stop(): Promise<void> {
-  const pid = readPid();
+  const info = await readInstance();
+  const pid = info?.pid ?? readPid();
   if (!pid || !isProcessAlive(pid)) {
+    await releaseInstance(pid || 0);
     await removePid();
     console.log(`${PRODUCT_NAME} is not running`);
     return;
   }
+  if (info?.owner === 'vscode') {
+    // 与扩展的 stopProxy 对称：写停止控制文件让拥有方自行关闭，避免跨进程误杀宿主。
+    await requestInstanceStop(info, process.pid);
+    console.log(`${PRODUCT_NAME} stop requested from the editor extension that owns the instance (pid=${pid}).`);
+    return;
+  }
   process.kill(pid, 'SIGTERM');
+  await releaseInstance(pid);
   await removePid();
   console.log(`${PRODUCT_NAME} stopped (pid=${pid})`);
 }
 
 async function status(): Promise<void> {
-  const pid = readPid();
-  const config = await loadConfig();
+  const info = await readInstance();
+  const pid = info?.pid ?? readPid();
   if (!pid || !isProcessAlive(pid)) {
     console.log(`${PRODUCT_NAME} is not running`);
     return;
   }
-  console.log(`${PRODUCT_NAME} is running (pid=${pid})`);
-  console.log(`proxy + console port: ${config.port}`);
-  console.log(`console: http://127.0.0.1:${config.port}/`);
+  const port = info?.port || (await loadConfig()).port;
+  console.log(`${PRODUCT_NAME} is running (pid=${pid}, owner=${info?.owner || 'legacy'})`);
+  console.log(`proxy + console port: ${port}`);
+  console.log(`console: http://127.0.0.1:${port}/`);
 }
 
 async function caCommand(): Promise<void> {

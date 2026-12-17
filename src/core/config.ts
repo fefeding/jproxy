@@ -88,13 +88,42 @@ export async function loadRules(): Promise<StoredRules> {
   return { raw, values };
 }
 
-export async function saveRules(raw: string, values: Record<string, string> = {}): Promise<void> {
+export interface RulesPaths {
+  rulesFile?: string;
+  valuesFile?: string;
+}
+
+/** 先写同目录临时文件再 rename，避免并发读时看到半截内容；失败时清理临时文件 */
+export async function atomicWriteFile(file: string, data: string): Promise<void> {
+  const dir = path.dirname(file);
+  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`);
+  await fsp.mkdir(dir, { recursive: true });
+  try {
+    await fsp.writeFile(tmp, data, 'utf8');
+    await fsp.rename(tmp, file);
+  } catch (err) {
+    await fsp.unlink(tmp).catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function saveRules(raw: string, values: Record<string, string> = {}, paths: RulesPaths = {}): Promise<void> {
   const config = await loadConfig();
-  await fsp.mkdir(configDir(), { recursive: true });
-  await Promise.all([
-    fsp.writeFile(config.rulesFile, raw, 'utf8'),
-    fsp.writeFile(config.valuesFile, JSON.stringify(values, null, 2), 'utf8')
+  const rulesFile = paths.rulesFile || config.rulesFile;
+  const valuesFile = paths.valuesFile || config.valuesFile;
+  // 两个文件分别原子写：先记录原值，第二个失败时回滚第一个，避免 rules 生效而 values 丢失。
+  const [previousRules, previousValues] = await Promise.all([
+    fsp.readFile(rulesFile, 'utf8').catch(() => undefined),
+    fsp.readFile(valuesFile, 'utf8').catch(() => undefined)
   ]);
+  await atomicWriteFile(rulesFile, raw);
+  try {
+    await atomicWriteFile(valuesFile, JSON.stringify(values, null, 2));
+  } catch (err) {
+    if (previousRules !== undefined) await atomicWriteFile(rulesFile, previousRules).catch(() => undefined);
+    if (previousValues !== undefined) await atomicWriteFile(valuesFile, previousValues).catch(() => undefined);
+    throw err;
+  }
 }
 
 export function readPid(): number | undefined {
@@ -126,4 +155,35 @@ export function isProcessAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+/** 监听规则文件（可多个）；rename 原子替换会触发目录事件，所以监听父目录并过滤文件名。
+ * 同一目录多个文件只建一个 watcher，避免多实例/多文件下句柄爆炸。 */
+export function watchRulesFile(files: string | string[], onChange: () => void, debounceMs = 150): () => void {
+  const list = Array.isArray(files) ? files : [files];
+  const dirs = new Map<string, Set<string>>();
+  for (const file of list) {
+    const dir = path.dirname(file);
+    const name = path.basename(file);
+    if (!dirs.has(dir)) dirs.set(dir, new Set());
+    dirs.get(dir)!.add(name);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const watchers: fs.FSWatcher[] = [];
+  for (const [dir, names] of dirs) {
+    fs.mkdirSync(dir, { recursive: true });
+    const watcher = fs.watch(dir, (_event, filename) => {
+      if (filename && !names.has(path.basename(String(filename)))) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        onChange();
+      }, debounceMs);
+    });
+    watchers.push(watcher);
+  }
+  return () => {
+    for (const watcher of watchers) watcher.close();
+    if (timer) clearTimeout(timer);
+  };
 }

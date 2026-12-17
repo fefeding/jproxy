@@ -41,6 +41,13 @@ export interface NavigateRequest {
 export type HostPush =
   | { kind: 'push'; type: 'notice'; message: string }
   | { kind: 'push'; type: 'captures'; items: CaptureSummary[] }
+  | {
+      kind: 'push';
+      type: 'rules';
+      raw: string;
+      values: Record<string, string>;
+      validation: RuleValidation;
+    }
   | ({ kind: 'push'; type: 'navigate' } & NavigateRequest)
   | ({ kind: 'push'; type: 'status' } & HostStatus);
 
@@ -64,6 +71,12 @@ export interface HostStatus {
   rules: number;
   captures: number;
   pid: number;
+  owner?: 'cli' | 'vscode' | 'unknown';
+  shared?: boolean;
+  /** 归属应用/主机/工作区，区分多个代码工具实例 */
+  app?: string;
+  host?: string;
+  workspace?: string;
 }
 
 export interface HostRulesPayload {
