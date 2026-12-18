@@ -73,11 +73,15 @@ await engine.applyResponse(ctx);
 
 ## Rule syntax
 
-Like whistle: **match pattern + one or more `operator://value`**. Supports `#` comments, `!` disabling and `@group` grouping.
+Like whistle: **match pattern + one or more `operator://value`**. Supports `#` comments, `!` disabling and `@group` grouping. An upstream target may also be written directly as a bare address or URL (equivalent to `target://`); the original request path is preserved.
 
 ````txt
 # Exact host + path
 api.example.com/v1/*  resHeaders://{"x-env":"test"}  resBody://{mockJson}
+
+# Forward to an upstream target (bare address or URL)
+test.example.com/jv/*  127.0.0.1:8080
+other.example.com/*  http://127.0.0.1:8080  reqHeaders://x-forwarded-proto=https
 
 # Wildcard host
 *.example.com  proxy://127.0.0.1:8888
@@ -96,10 +100,13 @@ api.example.com/v1/*  resHeaders://{"x-env":"test"}  resBody://{mockJson}
 
 | Operator | Purpose |
 | --- | --- |
+| `target` | Forward to an upstream target; bare `127.0.0.1:8080` equals `target://127.0.0.1:8080` |
+| `excludeFilter` | Skip the whole rule when the URL matches the pattern (whistle compatible) |
 | `host` / `realIp` | Rewrite Host / X-Forwarded-For |
 | `proxy` | Forward to another upstream proxy (HTTP CONNECT chain) |
 | `method` / `urlParams` | Rewrite method and query parameters |
 | `reqHeaders` / `resHeaders` | Rewrite request/response headers (JSON or `Key: value` text) |
+| `resCookies` | Write response `Set-Cookie` (supports `{valueName}`) |
 | `reqBody` / `resBody` | Replace request/response bodies |
 | `reqReplace` / `resReplace` | Regex replacement, `/regex/flags=replacement` |
 | `statusCode` | Rewrite the response status |
@@ -109,6 +116,8 @@ api.example.com/v1/*  resHeaders://{"x-env":"test"}  resBody://{mockJson}
 | `file` | Respond directly from a local file |
 | `log` | Write to captures and the console |
 | `script` | Invoke a plugin-registered script hook |
+
+The console Rules page has Simple / Advanced tabs. Simple edits common fields in a form (pattern, target, headers, status, body); Advanced keeps the full text editor. Both share the same rule text and validation flow.
 
 Rule priority: `exact > wildcard > regexp > path > all`; same priority follows file order. Lower-priority rules are applied first so more specific rules can override general ones.
 

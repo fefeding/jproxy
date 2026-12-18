@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Operator, OperatorApi, ScriptHandler } from '../types';
 import { lowerHeaders, mimeOf, parseHeaderText } from '../core/util';
+import { TARGET_OPERATOR } from './parser';
 
 /** script:// 的全局处理器注册表 */
 const scriptHandlers = new Map<string, ScriptHandler>();
@@ -66,6 +67,26 @@ function expandHome(input: string): string {
   return input;
 }
 
+/**
+ * 把裸地址 / URL 目标转成上游 URL。目标未带路径时沿用原请求路径，
+ * 这样 `api.example.com/v1/x  127.0.0.1:8080` 会打到 `http://127.0.0.1:8080/v1/x`。
+ */
+export function resolveTargetUrl(raw: string, originalUrl: string): URL | undefined {
+  const text = raw.trim();
+  if (!text) return undefined;
+  try {
+    const target = /^[A-Za-z][\w+.-]*:\/\//.test(text) ? new URL(text) : new URL(`http://${text}`);
+    if (target.pathname === '/') {
+      const original = new URL(originalUrl);
+      target.pathname = original.pathname;
+      target.search = original.search;
+    }
+    return target;
+  } catch {
+    return undefined;
+  }
+}
+
 /** 内置操作符。返回新数组，便于插件做副本修改。 */
 export function createBuiltinOperators(): Operator[] {
   const setReqHeader: Operator = {
@@ -84,12 +105,50 @@ export function createBuiltinOperators(): Operator[] {
     }
   };
 
+  const setResCookies: Operator = {
+    name: 'resCookies',
+    description: '写入 Set-Cookie（兼容 whistle 写法，支持 {valueName}）',
+    onResponse(value, api) {
+      const text = api.resolve(value).trim();
+      if (!text) return;
+      let cookies: string[];
+      if (text.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          cookies = Object.entries(parsed).map(([name, item]) => `${name}=${String(item)}`);
+        } catch {
+          cookies = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        }
+      } else {
+        cookies = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+      }
+      if (!cookies.length) return;
+      api.ctx.resHeaders['set-cookie'] = cookies.join(', ');
+    }
+  };
+
   const proxy: Operator = {
     name: 'proxy',
     description: '把请求转发到另一台上游代理',
     onRequest(value, api) {
       api.ctx.upstreamProxy = api.resolve(value);
     }
+  };
+
+  const target: Operator = {
+    name: TARGET_OPERATOR,
+    description: '把请求转发到指定上游目标（裸地址等价于 host:port）',
+    onRequest(value, api) {
+      const url = resolveTargetUrl(api.resolve(value), api.ctx.url);
+      if (url) api.ctx.upstreamUrl = url.toString();
+      else api.log(`invalid target: ${value}`);
+    }
+  };
+
+  // 实际过滤在 RuleEngine 中按规则整体判断，这里保留注册以便解析/校验通过
+  const excludeFilter: Operator = {
+    name: 'excludeFilter',
+    description: '命中该过滤模式时跳过整条规则（whistle 兼容）'
   };
 
   const host: Operator = {
@@ -283,7 +342,10 @@ export function createBuiltinOperators(): Operator[] {
   return [
     setReqHeader,
     setResHeader,
+    setResCookies,
     proxy,
+    target,
+    excludeFilter,
     host,
     realIp,
     method,

@@ -6,7 +6,7 @@
 
 import type { ProxyRule } from '../types';
 import { BUILTIN_OPERATORS } from '../core/constants';
-import { compilePattern, parseOperators, parseRules } from './parser';
+import { compilePattern, parseRuleTail, parseRules } from './parser';
 import { matchRule } from './matcher';
 
 export type IssueSeverity = 'error' | 'warning' | 'info';
@@ -44,16 +44,17 @@ export function extractValueRefs(text: string): string[] {
  * - 操作符名是否已注册（内置或 extraOperators）
  * - 正则模式 /.../flags 是否合法
  * - 通配模式是否含非法字符
- * - {name} 引用是否有对应值块
+ * - {name} 引用是否有对应的值块或外部 values 键值
  * - 值块是否未闭合 / 重复定义
  */
-export function validateRules(raw: string, extraOperators: string[] = []): RuleValidation {
+export function validateRules(raw: string, extraOperators: string[] = [], extraValues: string[] = []): RuleValidation {
   const issues: RuleIssue[] = [];
   const known = new Set<string>([...BUILTIN_OPERATORS, ...extraOperators]);
   const lines = raw.split(/\r?\n/);
 
   const set = parseRules(raw, 'default', known);
-  const valueNames = Object.keys(set.values);
+  const valueNames = Array.from(new Set([...Object.keys(set.values), ...extraValues]));
+  const valueNameSet = new Set(valueNames);
   const valueDefined = new Map<string, number>();
 
   let inValueBlock = false;
@@ -150,46 +151,66 @@ export function validateRules(raw: string, extraOperators: string[] = []): RuleV
       continue;
     }
 
-    const operators = parseOperators(rest, known);
+    const tail = parseRuleTail(rest, known);
+    const operators = tail.operators;
     const restColumn = colOffset + body.indexOf(rest) + 1;
-    if (operators.length === 0) {
-      issues.push({
-        line: lineNo,
-        column: restColumn,
-        severity: 'error',
-        message: '无法识别操作符，应写成 `name://value` 形式',
-        messageEn: 'Unrecognized operator; use the `name://value` form'
-      });
-      continue;
-    }
 
-    // 操作符之间未被识别的文本（首个操作符之前的片段）
-    const firstMatch = /(?:^|\s)([A-Za-z][\w-]*):\/\//.exec(rest);
-    const leading = firstMatch ? rest.slice(0, firstMatch.index + (firstMatch[0].startsWith(' ') ? 1 : 0)).trim() : rest.trim();
-    if (leading) {
-      issues.push({
-        line: lineNo,
-        column: restColumn,
-        severity: 'error',
-        message: `无法识别的片段「${leading}」，操作符必须写成 name://value`,
-        messageEn: `Unrecognized fragment "${leading}"; operators must be written as name://value`
-      });
+    for (const fragment of tail.unrecognized) {
+      const column = restColumn + fragment.index + 1;
+      const unknownOperators = Array.from(fragment.text.matchAll(/(?:^|\s)([A-Za-z][\w-]*):\/\//g));
+      if (unknownOperators.length) {
+        for (const match of unknownOperators) {
+          issues.push({
+            line: lineNo,
+            column,
+            severity: 'error',
+            message: `未知操作符「${match[1]}」，可参考右侧操作符速查`,
+            messageEn: `Unknown operator "${match[1]}"; see the operator reference on the right`
+          });
+        }
+      } else {
+        issues.push({
+          line: lineNo,
+          column,
+          severity: 'error',
+          message: `无法识别的片段「${fragment.text}」，操作符必须写成 name://value，目标地址可直接写 host:port`,
+          messageEn: `Unrecognized fragment "${fragment.text}"; use name://value or a bare host:port target`
+        });
+      }
+      for (const ref of extractValueRefs(fragment.text)) {
+        if (!valueNameSet.has(ref)) {
+          issues.push({
+            line: lineNo,
+            column,
+            severity: 'warning',
+            message: `引用的值块「${ref}」未定义，需在文件末尾添加 \`\`\`${ref} 块`,
+            messageEn: `Value block "${ref}" is undefined; add a \`\`\`${ref} block at the end of the file`
+          });
+        }
+      }
     }
 
     for (const op of operators) {
       const opIndex = rest.indexOf(op.raw);
       const opColumn = restColumn + Math.max(0, opIndex);
       if (!known.has(op.name)) {
-        issues.push({
-          line: lineNo,
-          column: opColumn,
-          severity: 'error',
-          message: `未知操作符「${op.name}」，可参考右侧操作符速查`,
-          messageEn: `Unknown operator "${op.name}"; see the operator reference on the right`
-        });
+        const unknownNames = new Set<string>([op.name]);
+        // 未注册操作符的值里可能还藏着其他 name://，一并提示，避免只报第一个
+        for (const match of op.value.matchAll(/(?:^|\s)([A-Za-z][\w-]*):\/\//g)) {
+          if (!known.has(match[1])) unknownNames.add(match[1]);
+        }
+        for (const name of unknownNames) {
+          issues.push({
+            line: lineNo,
+            column: opColumn,
+            severity: 'error',
+            message: `未知操作符「${name}」，可参考右侧操作符速查`,
+            messageEn: `Unknown operator "${name}"; see the operator reference on the right`
+          });
+        }
       }
       for (const ref of extractValueRefs(op.value)) {
-        if (!valueNames.includes(ref)) {
+        if (!valueNameSet.has(ref)) {
           issues.push({
             line: lineNo,
             column: opColumn,

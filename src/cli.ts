@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import os from 'node:os';
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { ProxyHandle } from './types';
+import type { ProxyHandle, RequestContext } from './types';
 import type { JProxyConfig } from './core/config';
 import {
   isProcessAlive,
@@ -31,13 +31,14 @@ import {
   requestInstanceStop,
   resolveInstance
 } from './core/instance';
-import { CaptureStore } from './core/capture-store';
+import { CaptureStore, isManagementCapture } from './core/capture-store';
 import { defaultCADir, ensureCA, CertificateManager } from './cert/ca';
 import { ForwardProxy } from './proxy/forward';
 import { ReverseProxy } from './proxy/reverse';
 import { Socks5Server } from './proxy/socks5';
 import { ManageServer } from './manage/server';
 import { DEFAULT_PROXY_PORT, PRODUCT_NAME } from './core/constants';
+import { isManagementAuthority } from './core/util';
 
 const execFileAsync = promisify(execFile);
 
@@ -58,17 +59,31 @@ export function isLoopbackAddress(address?: string): boolean {
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
 }
 
-/** 判断请求是否属于管理端：绝对 URL 始终是代理请求，只有 origin-form 的固定路径进入管理端。 */
-export function isManageRequest(req: IncomingMessage): boolean {
+/**
+ * 判断请求是否属于管理端。
+ * 固定路径的 origin-form 请求，以及目标为本机管理站点端口的请求（含 favicon 等资源）交给管理端；
+ * 其余绝对 URL 仍是代理请求，避免误拦截代理到相同端口的其他服务。
+ */
+export function isManageRequest(req: IncomingMessage, managePort?: number): boolean {
   const raw = req.url || '/';
-  if (/^https?:\/\//i.test(raw)) return false;
+  if (/^https?:\/\//i.test(raw)) {
+    if (!managePort) return false;
+    try {
+      return isManagementAuthority(new URL(raw).host, managePort);
+    } catch {
+      return false;
+    }
+  }
   let pathname: string;
   try {
     pathname = new URL(raw, 'http://localhost').pathname;
   } catch {
     return false;
   }
-  return pathname === '/' || pathname === '/index.html' || pathname === '/api' || pathname.startsWith('/api/');
+  if (pathname === '/' || pathname === '/index.html' || pathname === '/api' || pathname.startsWith('/api/')) return true;
+  // 浏览器直连控制台时，favicon 等静态资源以 origin-form 到达共享端口；
+  // 目标若就是本机管理站点，交回管理端，避免代理转发给自己形成回环。
+  return !!managePort && isManagementAuthority(req.headers.host, managePort);
 }
 
 function denyManagement(req: IncomingMessage, res: ServerResponse): void {
@@ -163,6 +178,12 @@ async function start(flags: CliFlags): Promise<void> {
   }
   const stored = await loadRules();
   const captures = new CaptureStore();
+  let capturePort = config.port;
+  const recordCapture = (ctx: RequestContext): void => {
+    // 管理站点自身流量（如 favicon）不再进入抓包列表
+    if (isManagementCapture(ctx, capturePort)) return;
+    captures.push(ctx);
+  };
   const log = (message: string) => console.log(`[${PRODUCT_NAME}] ${message}`);
 
   const proxy = new ForwardProxy({
@@ -173,7 +194,7 @@ async function start(flags: CliFlags): Promise<void> {
     upstreamProxy: config.upstreamProxy,
     rules: stored.raw,
     values: stored.values,
-    onCapture: (ctx) => captures.push(ctx),
+    onCapture: recordCapture,
     onLog: log
   });
   await proxy.init();
@@ -203,13 +224,14 @@ async function start(flags: CliFlags): Promise<void> {
   const sharedSockets = proxy.attach(sharedServer, (req, res) => {
     if (!isLoopbackAddress(req.socket.remoteAddress)) return denyManagement(req, res);
     void manageServer.handle(req, res);
-  }, isManageRequest);
+  }, (req) => isManageRequest(req, capturePort));
   await new Promise<void>((resolve, reject) => {
     sharedServer.once('error', reject);
     sharedServer.listen(config.port, flags.host || '0.0.0.0', resolve);
   });
   const address = sharedServer.address();
   const sharedPort = typeof address === 'object' && address ? address.port : config.port;
+  capturePort = sharedPort;
   proxy.setListeningPort(sharedPort);
   manageServer.setListeningPort(sharedPort);
 
@@ -221,7 +243,7 @@ async function start(flags: CliFlags): Promise<void> {
       routes: config.reverse,
       rules: stored.raw,
       values: stored.values,
-      onCapture: (ctx) => captures.push(ctx),
+      onCapture: recordCapture,
       onLog: log
     }).listen();
     handles.push(reverse);

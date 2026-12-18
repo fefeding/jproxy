@@ -147,7 +147,7 @@ export class ReverseProxy implements ProxyHandle {
       ctx.upstreamUrl = target.toString();
       if (route.changeOrigin !== false) ctx.reqHeaders.host = target.host;
 
-      const socket = await connectUpstream(ctx.upstreamUrl);
+      const socket = await connectUpstream(ctx.upstreamUrl, undefined, ctx);
       const lines = [
         `${ctx.method} ${target.pathname}${target.search} HTTP/1.1`,
         ...Object.entries(ctx.reqHeaders).map(([key, value]) => `${key}: ${value}`),

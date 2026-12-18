@@ -3,7 +3,7 @@ import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { CaptureStore, ForwardProxy, ManageServer, RuleEngine, toHar, validateRules, testPattern, extractValueRefs } from '../src/index';
+import { CaptureStore, ForwardProxy, ManageServer, RuleEngine, toHar, validateRules, testPattern, extractValueRefs, isManagementCapture } from '../src/index';
 import { isLoopbackAddress, isManageRequest } from '../src/cli';
 import type { RequestContext } from '../src/types';
 
@@ -46,6 +46,9 @@ function fakeCapture(id: string, overrides: Partial<RequestContext> = {}): Reque
     statusCode: 404,
     statusMessage: 'Not Found',
     remoteIp: '93.184.216.34',
+    clientPort: 54321,
+    targetIp: '93.184.216.35',
+    targetPort: 443,
     timing: { dns: 1, connect: 2, firstByte: 3, duration: 12 },
     reqHeaders: { host: 'example.com' },
     resHeaders: { 'content-type': 'application/json' },
@@ -142,7 +145,13 @@ describe('ManageServer', () => {
 
   beforeAll(async () => {
     captures.push(fakeCapture('cap-1'));
-    captures.push(fakeCapture('cap-2', { url: 'http://other.com/', host: 'other.com', statusCode: 200, isHttps: false }));
+    captures.push(fakeCapture('cap-2', {
+      url: 'http://other.com/',
+      host: 'other.com',
+      statusCode: 200,
+      isHttps: false,
+      matchedRules: []
+    }));
     server = await new ManageServer({
       port: 0,
       engine,
@@ -177,6 +186,7 @@ describe('ManageServer', () => {
     const before = await json('/api/rules');
     expect(before.raw).toBe('example.com/api/*  statusCode://404');
     expect(before.validation.ok).toBe(true);
+    expect(before.rules[0]).toMatchObject({ line: 1, raw: 'example.com/api/*  statusCode://404', operators: ['statusCode'] });
 
     const bad = await fetch(base + '/api/rules', {
       method: 'PUT',
@@ -210,6 +220,14 @@ describe('ManageServer', () => {
     });
     expect(invalid.ok).toBe(false);
 
+    const withValues = await json('/api/rules/validate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ raw: 'a.com  resCookies://{test1}', values: { test1: '{"token":"abc"}' } })
+    });
+    expect(withValues.ok).toBe(true);
+    expect(withValues.issues).toEqual([]);
+
     const hit = await json('/api/rules/test', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -229,11 +247,35 @@ describe('ManageServer', () => {
     const all = await json('/api/captures');
     expect(all.total).toBe(2);
     expect(all.items[0]).not.toHaveProperty('reqBody');
-    expect(all.items[0].matchedRules[0]).toBe('example.com/api/*  statusCode://404');
+    expect(all.items.find((item: { id: string }) => item.id === 'cap-1').matchedRules[0]).toBe('example.com/api/*  statusCode://404');
+    expect(all.items.find((item: { id: string }) => item.id === 'cap-1')).toMatchObject({
+      remoteIp: '93.184.216.34',
+      clientPort: 54321,
+      targetIp: '93.184.216.35',
+      targetPort: 443,
+      httpVersion: '1.1'
+    });
     const filtered = await json('/api/captures?q=other.com');
     expect(filtered.total).toBe(2);
     expect(filtered.items).toHaveLength(1);
     expect(filtered.items[0].host).toBe('other.com');
+
+    const ruleRaw = encodeURIComponent('example.com/api/*  statusCode://404');
+    const byRule = await json(`/api/captures?rule=${ruleRaw}`);
+    expect(byRule.items).toHaveLength(1);
+    expect(byRule.items[0].id).toBe('cap-1');
+    const withBoth = await json(`/api/captures?q=example.com&rule=${ruleRaw}`);
+    expect(withBoth.items).toHaveLength(1);
+    const noMatch = await json(`/api/captures?rule=${encodeURIComponent('none.com  statusCode://200')}`);
+    expect(noMatch.items).toHaveLength(0);
+  });
+
+  it('GET /api/export?ids= 按选中顺序导出', async () => {
+    const har = await (await fetch(base + '/api/export?ids=cap-2,cap-1,missing')).json();
+    expect(har.log.entries.map((entry: { request: { url: string } }) => entry.request.url)).toEqual([
+      'http://other.com/',
+      'https://example.com/api/users?id=1'
+    ]);
   });
 
   it('GET /api/captures/:id 详情、404、删除', async () => {
@@ -256,6 +298,13 @@ describe('ManageServer', () => {
     const har = await res.json();
     expect(har.log.version).toBe('1.2');
     expect(har.log.entries).toHaveLength(1);
+
+    const matched = await (
+      await fetch(base + `/api/export?rule=${encodeURIComponent('example.com/api/*  statusCode://404')}`)
+    ).json();
+    expect(matched.log.entries).toHaveLength(1);
+    const unmatched = await (await fetch(base + `/api/export?rule=${encodeURIComponent('none.com')}`)).json();
+    expect(unmatched.log.entries).toHaveLength(0);
   });
 
   it('POST /api/system-proxy 未提供 action 时返回 501', async () => {
@@ -269,6 +318,16 @@ describe('ManageServer', () => {
 });
 
 describe('CaptureStore', () => {
+  it('按命中规则原文精确过滤', () => {
+    const store = new CaptureStore();
+    store.push(fakeCapture('a'));
+    store.push(fakeCapture('b', { url: 'http://other.com/', host: 'other.com', matchedRules: [] }));
+    expect(store.filter('', 10, 'example.com/api/*  statusCode://404').map((ctx) => ctx.id)).toEqual(['a']);
+    expect(store.filter('', 10, 'example.com').map((ctx) => ctx.id)).toEqual([]);
+    expect(store.filter('other.com', 10, 'example.com/api/*  statusCode://404').map((ctx) => ctx.id)).toEqual([]);
+    expect(store.pick(['b', 'missing', 'a']).map((ctx) => ctx.id)).toEqual(['b', 'a']);
+  });
+
   it('按容量淘汰并保持索引一致', () => {
     const store = new CaptureStore(2);
     store.push(fakeCapture('a'));
@@ -286,7 +345,7 @@ describe('CaptureStore', () => {
 });
 
 describe('共享监听路由', () => {
-  const requestWithUrl = (url: string) => ({ url, headers: { host: 'localhost' } }) as IncomingMessage;
+  const requestWithUrl = (url: string, host = 'localhost') => ({ url, headers: { host } }) as IncomingMessage;
 
   it('只把 origin-form 的固定路径交给管理端', () => {
     expect(isManageRequest(requestWithUrl('/'))).toBe(true);
@@ -296,6 +355,19 @@ describe('共享监听路由', () => {
     expect(isManageRequest(requestWithUrl('http://example.com/api/status'))).toBe(false);
     expect(isManageRequest(requestWithUrl('https://example.com/api/status'))).toBe(false);
     expect(isManageRequest(requestWithUrl('/target'))).toBe(false);
+  });
+
+  it('指向管理站点端口的 favicon 等资源不再回环到代理', () => {
+    expect(isManageRequest(requestWithUrl('/favicon.ico', '127.0.0.1:9981'), 9981)).toBe(true);
+    expect(isManageRequest(requestWithUrl('/favicon.ico', 'localhost:9981'), 9981)).toBe(true);
+    expect(isManageRequest(requestWithUrl('http://127.0.0.1:9981/favicon.ico'), 9981)).toBe(true);
+    expect(isManageRequest(requestWithUrl('http://127.0.0.1:9981/favicon.ico'), 19981)).toBe(false);
+    expect(isManageRequest(requestWithUrl('http://example.com:9981/favicon.ico'), 9981)).toBe(false);
+    expect(isManagementCapture(fakeCapture('self', {
+      host: '127.0.0.1:9981',
+      url: 'http://127.0.0.1:9981/favicon.ico'
+    }), 9981)).toBe(true);
+    expect(isManagementCapture(fakeCapture('target'), 9981)).toBe(false);
   });
 
   it('管理端来源只认本机地址', () => {
@@ -312,6 +384,7 @@ describe('共享监听端到端', () => {
   let shared: http.Server;
   let proxy: ForwardProxy;
   let manage: ManageServer;
+  let captures: CaptureStore;
   let sharedPort = 0;
   let lanAddress: string | undefined;
 
@@ -323,12 +396,20 @@ describe('共享监听端到端', () => {
     await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
     const targetPort = (target.address() as AddressInfo).port;
 
-    proxy = new ForwardProxy({ port: 0, mitm: false, rules: `*  resHeaders://{"x-jproxy":"1"}` });
+    captures = new CaptureStore();
+    proxy = new ForwardProxy({
+      port: 0,
+      mitm: false,
+      rules: `*  resHeaders://{"x-jproxy":"1"}`,
+      onCapture: (ctx) => {
+        if (!isManagementCapture(ctx, sharedPort)) captures.push(ctx);
+      }
+    });
     await proxy.init();
     manage = new ManageServer({
       port: 0,
       engine: proxy.engine,
-      captures: new CaptureStore(),
+      captures,
       getStatus: () => ({ port: sharedPort, managePort: sharedPort })
     });
 
@@ -344,7 +425,7 @@ describe('共享监听端到端', () => {
         }
         void manage.handle(req, res);
       },
-      isManageRequest
+      (req) => isManageRequest(req, sharedPort)
     );
     await new Promise<void>((resolve) => shared.listen(0, '0.0.0.0', resolve));
     sharedPort = (shared.address() as AddressInfo).port;
@@ -369,6 +450,17 @@ describe('共享监听端到端', () => {
     expect(await page.text()).toContain('jProxy');
     const status = await (await fetch(`http://127.0.0.1:${sharedPort}/api/status`)).json();
     expect(status).toMatchObject({ port: sharedPort, managePort: sharedPort });
+  });
+
+  it('访问管理站点自身的请求不进入抓包列表', async () => {
+    const before = captures.size;
+    const favicon = await fetch(`http://127.0.0.1:${sharedPort}/favicon.ico`);
+    expect(favicon.status).toBe(204);
+
+    const api = await requestViaProxy(sharedPort, `http://127.0.0.1:${sharedPort}/api/status`);
+    expect(api.status).toBe(200);
+    expect(JSON.parse(api.body)).toMatchObject({ port: sharedPort, managePort: sharedPort });
+    expect(captures.size).toBe(before);
   });
 
   it('绝对 URL 的代理请求（含 /api 路径）不会被管理端截获', async () => {

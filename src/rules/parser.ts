@@ -5,7 +5,10 @@
  */
 
 import type { ProxyRule, RuleOperatorEntry, RuleSet } from '../types';
-import { OPERATOR_SUFFIX } from '../core/constants';
+import { BUILTIN_OPERATORS, OPERATOR_SUFFIX } from '../core/constants';
+
+/** 裸地址目标在规则内部归一化为此操作符 */
+export const TARGET_OPERATOR = 'target';
 
 /** 把通配符字符串转成正则（* 匹配任意字符） */
 export function wildcardToRegExp(input: string, anchored = true): RegExp {
@@ -13,26 +16,84 @@ export function wildcardToRegExp(input: string, anchored = true): RegExp {
   return new RegExp(`${anchored ? '^' : ''}${escaped}${anchored ? '$' : ''}`);
 }
 
-/**
- * 解析一行里的所有 operator://value，value 截止到下一个 operator 开头。
- * `known` 传入已注册的操作符名集合时，值内部的 `xxx://`（如 redirect 的目标 URL、
- * proxy 的上游地址）只有 name 在集合中才会被视为下一个操作符，否则保留在值里。
- */
-export function parseOperators(rest: string, known?: ReadonlySet<string>): RuleOperatorEntry[] {
-  const out: RuleOperatorEntry[] = [];
-  const matches = Array.from(rest.matchAll(/(?:^|\s)([A-Za-z][\w-]*):\/\//g)).filter((match, index) => {
-    // 不提供 known 时保持原行为；提供时首个操作符总是接受，后续的必须是已知操作符名
-    return !known || index === 0 || known.has(match[1]);
-  });
-  for (let i = 0; i < matches.length; i++) {
-    const match = matches[i];
-    const name = match[1];
-    const valueStart = (match.index ?? 0) + match[0].length;
-    const valueEnd = i + 1 < matches.length ? (matches[i + 1].index ?? rest.length) : rest.length;
-    const value = rest.slice(valueStart, valueEnd).trim();
-    out.push({ name, value, raw: `${name}${OPERATOR_SUFFIX}${value}` });
+/** 第一个 token 是否可当作上游目标：host:port、http(s)://... 等 */
+function isTargetToken(token: string, known: ReadonlySet<string>): boolean {
+  const scheme = /^([A-Za-z][\w+.-]*):\/\//.exec(token)?.[1]?.toLowerCase();
+  if (scheme) {
+    // 已注册操作符（含插件自定义）优先按操作符解析
+    if (known.has(scheme)) return false;
+    return /^(?:https?|wss?|http2|tcp|tls)$/.test(scheme);
   }
-  return out;
+  if (/^\[[^\]]+\]:\d+(?:\/\S*)?$/.test(token)) return true;
+  if (/^[\w.-]+:\d+(?:\/\S*)?$/.test(token)) return true;
+  return /^(?:localhost|[\w-]+(?:\.[\w-]+)+)(?:\/\S*)?$/i.test(token);
+}
+
+export interface RuleTail {
+  operators: RuleOperatorEntry[];
+  /** 未被识别的片段（含未注册的 name://），供校验器提示 */
+  unrecognized: Array<{ text: string; index: number }>;
+}
+
+/**
+ * 解析一行里的所有 operator://value，value 截止到下一个已知 operator 开头。
+ * 额外的宽松语法：第一个 token 若是裸地址或 http(s) URL，直接视作 target 操作符。
+ * `known` 传入已注册的操作符名集合时，值内部的 `xxx://`（如 redirect 的目标 URL）
+ * 只有 name 在集合中才会被视为下一个操作符，否则保留在值里。
+ */
+export function parseRuleTail(rest: string, known?: ReadonlySet<string>): RuleTail {
+  const knownNames = new Set<string>([...BUILTIN_OPERATORS, ...(known || [])]);
+  const operators: RuleOperatorEntry[] = [];
+  const unrecognized: Array<{ text: string; index: number }> = [];
+
+  let cursor = 0;
+  const firstToken = /^(\s*)(\S+)/.exec(rest);
+  if (firstToken && isTargetToken(firstToken[2], knownNames)) {
+    const target = firstToken[2];
+    operators.push({ name: TARGET_OPERATOR, value: target, raw: `${TARGET_OPERATOR}${OPERATOR_SUFFIX}${target}` });
+    cursor = firstToken[1].length + target.length;
+  }
+
+  const body = rest.slice(cursor);
+  const matches = Array.from(body.matchAll(/(?:^|\s)([A-Za-z][\w-]*):\/\//g));
+  let pos = 0;
+  let i = 0;
+  while (i < matches.length) {
+    const match = matches[i];
+    const matchStart = match.index ?? 0;
+    const leading = body.slice(pos, matchStart).trim();
+    if (leading) unrecognized.push({ text: leading, index: cursor + pos });
+
+    let end = body.length;
+    for (let j = i + 1; j < matches.length; j++) {
+      if (knownNames.has(matches[j][1])) {
+        end = matches[j].index ?? body.length;
+        break;
+      }
+    }
+    // 与旧行为一致：第一个操作符总是接受（插件可能在 setRules 之后才注册）
+    if (knownNames.has(match[1]) || i === 0) {
+      const tokenStart = matchStart + (/^\s/.test(match[0]) ? 1 : 0);
+      const valueStart = tokenStart + match[1].length + OPERATOR_SUFFIX.length;
+      const value = body.slice(valueStart, end).trim();
+      operators.push({ name: match[1], value, raw: `${match[1]}${OPERATOR_SUFFIX}${value}` });
+    } else {
+      const text = body.slice(matchStart, end).trim();
+      if (text) unrecognized.push({ text, index: cursor + matchStart });
+    }
+    pos = end;
+    i++;
+    while (i < matches.length && (matches[i].index ?? 0) < end) i++;
+  }
+  const tail = body.slice(pos).trim();
+  if (tail) unrecognized.push({ text: tail, index: cursor + pos });
+
+  return { operators, unrecognized };
+}
+
+/** 解析一行里的所有操作符（裸地址已归一化为 target） */
+export function parseOperators(rest: string, known?: ReadonlySet<string>): RuleOperatorEntry[] {
+  return parseRuleTail(rest, known).operators;
 }
 
 /** 判断并编译正则模式 /pattern/flags */

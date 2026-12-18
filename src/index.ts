@@ -6,7 +6,7 @@
 export * from './types';
 
 export { DEFAULT_PROXY_PORT, DEFAULT_MANAGE_PORT, BUILTIN_OPERATORS, PRODUCT_NAME } from './core/constants';
-export { parseHeaderText, lowerHeaders, resolveValue, normalizeProxyAddress, mimeOf, safeJson } from './core/util';
+export { parseHeaderText, lowerHeaders, resolveValue, normalizeProxyAddress, mimeOf, safeJson, isManagementAuthority } from './core/util';
 export {
   configDir,
   configPath,
@@ -40,7 +40,7 @@ export {
   requestInstanceStop
 } from './core/instance';
 export type { InstanceInfo, InstanceOwner, InstanceResolution, PortStatus, StopControl } from './core/instance';
-export { CaptureStore, captureToJson, captureToSummary } from './core/capture-store';
+export { CaptureStore, captureToJson, captureToSummary, isManagementCapture } from './core/capture-store';
 export type { CaptureJson, CaptureSummary } from './core/capture-store';
 export { toHar, toHarEntry } from './core/har';
 

@@ -5,6 +5,7 @@
  */
 
 import { createRuleEditor } from './rule-editor';
+import { createSimpleRuleEditor } from './simple-rules';
 import { getLocale, t, toggleLocale, subscribeLocale, watchSystemLocale, hasExplicitLocale, LOCALE_LABELS } from './i18n';
 import { getMode, getResolvedMode, toggleMode, subscribeTheme, watchThemeChanges, watchSystemTheme } from './theme';
 import type { RuleIssue, RuleValidation } from '../rules/validate';
@@ -34,6 +35,17 @@ function localizeIssues(list: RuleIssue[]): RuleIssue[] {
   return list.map((issue) => ({ ...issue, message: localized(issue.message, issue.messageEn) }));
 }
 
+/** 抓包页规则下拉框所需的规则摘要（由管理 API 提供） */
+export interface RuleOption {
+  id: string;
+  line: number;
+  raw: string;
+  pattern: string;
+  group?: string;
+  enabled: boolean;
+  operators: string[];
+}
+
 export interface CaptureSummary {
   id: string;
   startedAt: number;
@@ -42,9 +54,17 @@ export interface CaptureSummary {
   host: string;
   path: string;
   isHttps: boolean;
+  isWebSocket?: boolean;
   statusCode: number;
   error?: string;
-  timing: { duration?: number };
+  timing: { duration?: number; dns?: number; connect?: number; firstByte?: number };
+  httpVersion?: string;
+  remoteIp?: string;
+  clientPort?: number;
+  targetIp?: string;
+  targetPort?: number;
+  upstreamUrl?: string;
+  upstreamProxy?: string;
   matchedRules: string[];
   reqBodySize: number;
   resBodySize: number;
@@ -59,6 +79,11 @@ export interface CaptureDetail {
   statusCode: number;
   statusMessage?: string;
   remoteIp?: string;
+  clientPort?: number;
+  targetIp?: string;
+  targetPort?: number;
+  upstreamUrl?: string;
+  upstreamProxy?: string;
   timing: { dns?: number; connect?: number; firstByte?: number; duration?: number };
   error?: string;
   reqHeaders: Record<string, string>;
@@ -81,19 +106,146 @@ export interface PluginInfo {
 /** 传输层：控制台用 fetch，VSCode webview 用消息桥实现同一接口 */
 export interface ConsoleTransport {
   getStatus(): Promise<Record<string, unknown>>;
-  getRules(): Promise<{ raw: string; values: Record<string, string>; validation: RuleValidation }>;
+  getRules(): Promise<{ raw: string; values: Record<string, string>; rules: RuleOption[]; validation: RuleValidation }>;
   saveRules(raw: string, values: Record<string, string>): Promise<{ ok: boolean; message?: string; validation?: RuleValidation }>;
-  validateRules(raw: string): Promise<RuleValidation>;
+  validateRules(raw: string, values?: Record<string, string>): Promise<RuleValidation>;
   testPattern(pattern: string, url: string): Promise<{ matched: boolean }>;
   getOperators(): Promise<{ builtin: OperatorRef[]; custom: string[] }>;
   getPlugins(): Promise<PluginInfo[]>;
-  getCaptures(query: string): Promise<{ total: number; items: CaptureSummary[] }>;
+  getCaptures(query: string, rule?: string): Promise<{ total: number; items: CaptureSummary[] }>;
   getCapture(id: string): Promise<CaptureDetail>;
   deleteCapture(id: string): Promise<void>;
   clearCaptures(): Promise<void>;
-  exportHar(query: string): Promise<Blob>;
+  exportHar(query: string, rule?: string, ids?: string[]): Promise<Blob>;
   setSystemProxy?(address: string | null): Promise<void>;
   installCa?(): Promise<void>;
+}
+
+function captureCell(key: CaptureColumnKey, item: CaptureSummary): HTMLTableCellElement {
+  if (key === 'method') {
+    const td = el('td');
+    td.appendChild(el('span', `method ${item.method.toLowerCase()}`, item.method));
+    return td;
+  }
+  if (key === 'status') {
+    const td = el('td');
+    td.appendChild(el('span', `status ${statusClass(item.statusCode)}`, item.error ? 'ERR' : String(item.statusCode || '—')));
+    return td;
+  }
+  const muted = key === 'size' || key === 'reqSize' || key === 'time' || key === 'dns' || key === 'connect' || key === 'firstByte';
+  const td = el('td', key === 'url' ? 'url-cell' : muted ? 'size-cell' : undefined, columnText(key, item));
+  if (key === 'url') {
+    const slash = item.url.indexOf('/', item.url.indexOf('://') + 3);
+    td.innerHTML = `<span class="host">${escapeHtml(item.url.slice(0, slash))}</span>${escapeHtml(item.url.slice(slash))}`;
+  }
+  if (key === 'rules') td.title = item.matchedRules.join('\n');
+  if (key === 'target') td.title = item.url;
+  return td;
+}
+
+type SplitSide = 'left' | 'right';
+
+/** 为左右分栏加入可拖动的 6px 分隔线，宽度比例存 localStorage */
+function createSplitter(
+  layout: HTMLElement,
+  rightPane: HTMLElement,
+  storageKey: string,
+  defaultRatio: number,
+  side: SplitSide
+): { apply(): void; destroy(): void } {
+  const divider = el('div', 'splitter');
+  divider.title = t('common.resize');
+  divider.setAttribute('data-i18n-title', 'common.resize');
+  layout.insertBefore(divider, rightPane);
+
+  let ratio = defaultRatio;
+  try {
+    const saved = Number(globalThis.localStorage?.getItem(storageKey));
+    if (Number.isFinite(saved) && saved > 0.1 && saved < 0.9) ratio = saved;
+  } catch {
+    /* 持久化不可用时用默认比例 */
+  }
+
+  function apply(): void {
+    const rect = layout.getBoundingClientRect();
+    if (rect.width < 700) {
+      layout.style.gridTemplateColumns = '';
+      return;
+    }
+    const total = rect.width - 6;
+    const min = Math.min(280, total / 2);
+    const size = Math.max(min, Math.min(total - min, ratio * total));
+    layout.style.gridTemplateColumns =
+      side === 'left' ? `${Math.round(size)}px 6px 1fr` : `1fr 6px ${Math.round(size)}px`;
+  }
+
+  function persist(): void {
+    try {
+      globalThis.localStorage?.setItem(storageKey, String(ratio));
+    } catch {
+      /* 忽略持久化失败 */
+    }
+  }
+
+  let dragging = false;
+  let previousCursor = '';
+  let previousSelect = '';
+  const onMove = (event: PointerEvent): void => {
+    if (!dragging) return;
+    const rect = layout.getBoundingClientRect();
+    const total = rect.width - 6;
+    const min = Math.min(280, total / 2);
+    const raw = side === 'left' ? event.clientX - rect.left : rect.right - event.clientX;
+    ratio = Math.max(min, Math.min(total - min, raw)) / total;
+    apply();
+  };
+  const onUp = (): void => {
+    if (!dragging) return;
+    dragging = false;
+    divider.classList.remove('dragging');
+    document.body.style.cursor = previousCursor;
+    document.body.style.userSelect = previousSelect;
+    persist();
+  };
+
+  divider.addEventListener('pointerdown', (event) => {
+    if (layout.getBoundingClientRect().width < 700) return;
+    dragging = true;
+    previousCursor = document.body.style.cursor;
+    previousSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    divider.classList.add('dragging');
+    divider.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  divider.addEventListener('pointermove', onMove);
+  divider.addEventListener('pointerup', onUp);
+  divider.addEventListener('pointercancel', onUp);
+  divider.addEventListener('lostpointercapture', onUp);
+  divider.addEventListener('dblclick', () => {
+    ratio = defaultRatio;
+    apply();
+    persist();
+  });
+  window.addEventListener('resize', apply);
+  apply();
+
+  return {
+    apply,
+    destroy() {
+      window.removeEventListener('resize', apply);
+      divider.remove();
+    }
+  };
+}
+
+function captureQuery(query: string, rule?: string, ids?: string[]): string {
+  const params = new URLSearchParams();
+  if (query) params.set('q', query);
+  if (rule) params.set('rule', rule);
+  if (ids?.length) params.set('ids', ids.join(','));
+  return params.toString();
 }
 
 export function createFetchTransport(): ConsoleTransport {
@@ -123,16 +275,16 @@ export function createFetchTransport(): ConsoleTransport {
     getStatus: () => json('/api/status'),
     getRules: () => json('/api/rules'),
     saveRules: (raw, values) => json('/api/rules', jsonInit('PUT', { raw, values })),
-    validateRules: (raw) => json('/api/rules/validate', jsonInit('POST', { raw })),
+    validateRules: (raw, values) => json('/api/rules/validate', jsonInit('POST', { raw, values })),
     testPattern: (pattern, url) => json('/api/rules/test', jsonInit('POST', { pattern, url })),
     getOperators: () => json('/api/operators'),
     getPlugins: () => json('/api/plugins'),
-    getCaptures: (query) => json(`/api/captures?q=${encodeURIComponent(query)}`),
+    getCaptures: (query, rule) => json(`/api/captures?${captureQuery(query, rule)}`),
     getCapture: (id) => json(`/api/captures/${id}`),
     deleteCapture: async (id) => json(`/api/captures/${id}`, { method: 'DELETE' }),
     clearCaptures: async () => json('/api/captures', { method: 'DELETE' }),
-    exportHar: async (query) => {
-      const response = await fetch(`/api/export?q=${encodeURIComponent(query)}`);
+    exportHar: async (query, rule, ids) => {
+      const response = await fetch(`/api/export?${captureQuery(query, rule, ids)}`);
       if (!response.ok) throw new Error(`export failed: ${response.status}`);
       return response.blob();
     }
@@ -160,6 +312,122 @@ function formatSize(bytes: number): string {
 
 function statusClass(code: number): string {
   return code >= 500 ? 's5' : code >= 400 ? 's4' : code >= 300 ? 's3' : code >= 200 ? 's2' : '';
+}
+
+function clipText(text: string, max = 4000): string {
+  if (!text) return '（无）';
+  return text.length > max ? `${text.slice(0, max)}\n… (truncated)` : text;
+}
+
+function formatHeaders(headers: Record<string, string>): string {
+  const entries = Object.entries(headers || {});
+  return entries.length ? entries.map(([key, value]) => `${key}: ${value}`).join('\n') : '（无）';
+}
+
+type CaptureColumnKey =
+  | 'method' | 'status' | 'url' | 'host' | 'path' | 'target' | 'targetHost' | 'targetIp' | 'targetPort'
+  | 'clientIp' | 'clientPort' | 'protocol' | 'httpVersion' | 'type' | 'size' | 'reqSize'
+  | 'time' | 'dns' | 'connect' | 'firstByte' | 'rules' | 'websocket' | 'start';
+
+const CAPTURE_COLUMN_KEYS: CaptureColumnKey[] = [
+  'method', 'status', 'url', 'host', 'path', 'target', 'targetHost', 'targetIp', 'targetPort',
+  'clientIp', 'clientPort', 'protocol', 'httpVersion', 'type', 'size', 'reqSize',
+  'time', 'dns', 'connect', 'firstByte', 'rules', 'websocket', 'start'
+];
+const DEFAULT_CAPTURE_COLUMNS: CaptureColumnKey[] = ['method', 'status', 'url', 'type', 'size', 'time'];
+const CAPTURE_COLUMNS_STORAGE = 'jproxy.captureColumns';
+
+function loadCaptureColumns(): CaptureColumnKey[] {
+  try {
+    const raw = globalThis.localStorage?.getItem(CAPTURE_COLUMNS_STORAGE);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        const valid = parsed.filter((key): key is CaptureColumnKey => CAPTURE_COLUMN_KEYS.includes(key as CaptureColumnKey));
+        if (valid.length) return valid;
+      }
+    }
+  } catch {
+    /* 隐私模式下 localStorage 不可用时使用默认列 */
+  }
+  return DEFAULT_CAPTURE_COLUMNS.slice();
+}
+
+function saveCaptureColumns(keys: CaptureColumnKey[]): void {
+  try {
+    globalThis.localStorage?.setItem(CAPTURE_COLUMNS_STORAGE, JSON.stringify(keys));
+  } catch {
+    /* 忽略持久化失败 */
+  }
+}
+
+function targetUrlOf(item: CaptureSummary): string {
+  return item.upstreamUrl || item.url;
+}
+
+function targetPortOf(item: CaptureSummary): number | undefined {
+  if (item.targetPort) return item.targetPort;
+  try {
+    const url = new URL(targetUrlOf(item));
+    return Number(url.port) || (url.protocol === 'https:' || url.protocol === 'wss:' ? 443 : 80);
+  } catch {
+    return undefined;
+  }
+}
+
+function columnText(key: CaptureColumnKey, item: CaptureSummary): string {
+  switch (key) {
+    case 'method':
+      return item.method;
+    case 'status':
+      return item.error ? 'ERR' : String(item.statusCode || '—');
+    case 'url':
+      return item.url;
+    case 'host':
+      return item.host;
+    case 'path':
+      return item.path;
+    case 'target':
+      return targetUrlOf(item);
+    case 'targetHost':
+      try {
+        return new URL(targetUrlOf(item)).host;
+      } catch {
+        return item.host;
+      }
+    case 'targetIp':
+      return item.targetIp || '—';
+    case 'targetPort':
+      return targetPortOf(item) ? String(targetPortOf(item)) : '—';
+    case 'clientIp':
+      return item.remoteIp || '—';
+    case 'clientPort':
+      return item.clientPort ? String(item.clientPort) : '—';
+    case 'protocol':
+      return item.upstreamUrl ? item.upstreamUrl.split('://')[0] : item.isHttps ? 'https' : 'http';
+    case 'httpVersion':
+      return item.httpVersion || '—';
+    case 'type':
+      return item.mimeType.split(';')[0].replace(/^application\/(json|javascript)$/, '$1').trim() || (item.isHttps ? 'https' : 'http');
+    case 'size':
+      return formatSize(item.resBodySize);
+    case 'reqSize':
+      return formatSize(item.reqBodySize);
+    case 'time':
+      return `${item.timing?.duration ?? 0} ms`;
+    case 'dns':
+      return `${item.timing?.dns ?? 0} ms`;
+    case 'connect':
+      return `${item.timing?.connect ?? 0} ms`;
+    case 'firstByte':
+      return `${item.timing?.firstByte ?? 0} ms`;
+    case 'rules':
+      return item.matchedRules[0] || '—';
+    case 'websocket':
+      return item.isWebSocket ? 'WS' : '—';
+    case 'start':
+      return new Date(item.startedAt).toLocaleTimeString();
+  }
 }
 
 function tryFormatJson(text: string): string | null {
@@ -190,6 +458,8 @@ export interface ConsoleAppOptions {
   compact?: boolean;
   /** 外部提供的保存实现（VSCode 直接写文件） */
   onSaveRules?: (raw: string) => Promise<void>;
+  /** 提供后右键菜单显示「引用到 AI 对话」，VSCode webview 通过消息桥实现 */
+  onSendToAi?: (text: string) => void | Promise<void>;
 }
 
 export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { destroy(): void } {
@@ -201,9 +471,15 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   let issues: RuleIssue[] = [];
   let selectedId: string | undefined;
   let captures: CaptureSummary[] = [];
+  let ruleOptions: RuleOption[] = [];
+  let selectedRule = '';
+  let captureColumns = loadCaptureColumns();
+  let rulesSplitter: ReturnType<typeof createSplitter> | undefined;
+  let capturesSplitter: ReturnType<typeof createSplitter> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  let valuesValidateTimer: ReturnType<typeof setTimeout> | undefined;
 
   root.innerHTML = '';
   const app = el('div', compact ? 'app compact' : 'app');
@@ -287,7 +563,11 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     view = next;
     for (const [name, section] of views) section.classList.toggle('active', name === next);
     for (const [name, anchor] of navAnchors) anchor.classList.toggle('active', name === next);
-    if (next === 'captures') void refreshCaptures();
+    if (next === 'captures') {
+      capturesSplitter?.apply();
+      void refreshCaptures();
+    }
+    if (next === 'rules') rulesSplitter?.apply();
     if (next === 'plugins') void refreshPlugins();
     if (next === 'overview') void refreshStatus();
     if (next === 'docs') renderDocs();
@@ -382,8 +662,19 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   rulesView.appendChild(head('rules.title', 'rules.subtitle', reloadBtn, saveBtn));
   const rulesLayout = el('div', 'rules-layout');
   const rulesMain = el('div', 'rules-main');
+  const ruleTabs = el('div', 'rule-tabs');
+  const tabSimple = el('button', 'active', t('rules.tabSimple'));
+  tabSimple.setAttribute('data-i18n', 'rules.tabSimple');
+  const tabAdvanced = el('button', undefined, t('rules.tabAdvanced'));
+  tabAdvanced.setAttribute('data-i18n', 'rules.tabAdvanced');
+  ruleTabs.append(tabSimple, tabAdvanced);
+  const simpleHost = el('div', 'simple-host');
+  simpleHost.style.display = 'none';
+  const advancedHost = el('div');
+  advancedHost.style.cssText = 'flex:1;min-height:0;display:flex';
   const editorHost = el('div');
   editorHost.style.cssText = 'flex:1;min-height:0;display:flex';
+  advancedHost.appendChild(editorHost);
   const rulesStatus = el('div', 'rules-status');
   const statusText = el('span');
   const statusHint = el('span');
@@ -392,7 +683,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   }
   renderStatusHint();
   rulesStatus.append(statusText, el('span', 'spacer'), statusHint);
-  rulesMain.append(editorHost, rulesStatus);
+  rulesMain.append(ruleTabs, simpleHost, advancedHost, rulesStatus);
   const rulesSide = el('div', 'rules-side');
   const sideTabs = el('div', 'side-tabs');
   const tabIssues = el('button', 'active', t('rules.tabIssues'));
@@ -406,10 +697,25 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   rulesSide.append(sideTabs, sidePanel);
   rulesLayout.append(rulesMain, rulesSide);
   rulesView.appendChild(rulesLayout);
+  rulesSplitter = createSplitter(rulesLayout, rulesSide, 'jproxy.rulesSplit', 0.28, 'right');
 
   let editor: ReturnType<typeof createRuleEditor> | undefined;
+  let simpleEditor: ReturnType<typeof createSimpleRuleEditor> | undefined;
   let valuesArea: HTMLTextAreaElement | undefined;
   let sideTab: 'issues' | 'ops' | 'values' = 'issues';
+  let ruleMode: 'simple' | 'advanced' = 'simple';
+
+  function setRuleMode(next: 'simple' | 'advanced'): void {
+    ruleMode = next;
+    tabSimple.classList.toggle('active', next === 'simple');
+    tabAdvanced.classList.toggle('active', next === 'advanced');
+    simpleHost.style.display = next === 'simple' ? '' : 'none';
+    advancedHost.style.display = next === 'advanced' ? 'flex' : 'none';
+    if (next === 'simple') simpleEditor?.setValue(editor?.getValue() ?? rulesRaw);
+    else if (editor && simpleEditor && editor.getValue() !== simpleEditor.getValue()) editor.setValue(simpleEditor.getValue());
+  }
+  tabSimple.addEventListener('click', () => setRuleMode('simple'));
+  tabAdvanced.addEventListener('click', () => setRuleMode('advanced'));
 
   function renderSide(): void {
     tabIssues.classList.toggle('active', sideTab === 'issues');
@@ -436,8 +742,8 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       docsBtn.addEventListener('click', () => switchView('docs'));
       sidePanel.appendChild(docsBtn);
       const groups: Array<[string, string[]]> = [
-        [t('rules.reqPhase'), ['host', 'realIp', 'proxy', 'method', 'urlParams', 'reqHeaders', 'reqBody', 'reqReplace', 'redirect', 'file', 'log', 'script']],
-        [t('rules.resPhase'), ['resHeaders', 'resBody', 'resReplace', 'statusCode', 'cache', 'disableCache', 'delay']]
+        [t('rules.reqPhase'), ['target', 'excludeFilter', 'host', 'realIp', 'proxy', 'method', 'urlParams', 'reqHeaders', 'reqBody', 'reqReplace', 'redirect', 'file', 'log', 'script']],
+        [t('rules.resPhase'), ['resHeaders', 'resCookies', 'resBody', 'resReplace', 'statusCode', 'cache', 'disableCache', 'delay']]
       ];
       for (const [title, names] of groups) {
         const group = el('div', 'op-group');
@@ -470,7 +776,19 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
         valuesArea!.style.borderColor = '';
       } catch {
         valuesArea!.style.borderColor = 'var(--jp-danger)';
+        return;
       }
+      // values 里的键也能满足 {name} 引用，编辑后重新校验但不重建面板（避免丢失输入焦点）
+      clearTimeout(valuesValidateTimer);
+      valuesValidateTimer = setTimeout(() => {
+        void transport
+          .validateRules(editor?.getValue() ?? rulesRaw, rulesValues)
+          .then((result) => {
+            applyIssues(localizeIssues(result.issues));
+            editor?.setIssues(issues);
+          })
+          .catch(() => undefined);
+      }, 250);
     });
     sidePanel.append(hint, valuesArea);
   }
@@ -494,17 +812,20 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     const data = await transport.getRules();
     rulesRaw = displayRaw(data.raw);
     rulesValues = data.values || {};
+    ruleOptions = data.rules || [];
+    renderRuleFilter();
     issues = localizeIssues(data.validation.issues);
     if (editor) {
       editor.setValue(rulesRaw);
       editor.setIssues(issues);
     }
+    if (ruleMode === 'simple') simpleEditor?.setValue(rulesRaw);
     renderSide();
   }
 
   async function saveRules(): Promise<void> {
     const raw = editor?.getValue() ?? rulesRaw;
-    const validation = await transport.validateRules(raw);
+    const validation = await transport.validateRules(raw, rulesValues);
     issues = localizeIssues(validation.issues);
     editor?.setIssues(issues);
     renderSide();
@@ -521,6 +842,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       rulesRaw = raw;
       toast(t('rules.saved'), 'ok');
       void refreshStatus();
+      void refreshRuleOptions();
     } catch (err) {
       toast((err as Error).message, 'error');
       if ((err as Error & { validation?: RuleValidation }).validation) {
@@ -531,6 +853,18 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     }
   }
 
+  function applyIssues(next: RuleIssue[]): void {
+    issues = next;
+    const errors = next.filter((issue) => issue.severity === 'error').length;
+    const warnings = next.length - errors;
+    statusText.innerHTML = '';
+    statusText.append(
+      el('span', errors ? 'err' : 'ok', errors ? t('rules.nErrors', { n: errors }) : t('rules.valid')),
+      errors || warnings ? el('span', warnings ? 'warn' : '', warnings ? t('rules.nWarnings', { n: warnings }) : '') : (el('span') as HTMLElement)
+    );
+    if (sideTab === 'issues') renderSide();
+  }
+
   saveBtn.addEventListener('click', () => void saveRules());
   reloadBtn.addEventListener('click', () => {
     void loadRules().then(() => toast(t('rules.reloaded')));
@@ -538,15 +872,115 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
 
   // ───── 抓包 ─────
   const capturesView = views.get('captures')!;
+  const columnsBtn = el('button', 'btn', t('columns.title')) as HTMLButtonElement;
+  columnsBtn.setAttribute('data-i18n', 'columns.title');
+  const columnsMenu = el('div', 'column-menu');
+  columnsMenu.style.display = 'none';
+  root.appendChild(columnsMenu);
+  const ruleSelect = el('select', 'field rule-filter') as HTMLSelectElement;
+  ruleSelect.title = t('captures.ruleFilter');
+  ruleSelect.setAttribute('data-i18n-title', 'captures.ruleFilter');
+  ruleSelect.style.maxWidth = '260px';
   const searchInput = el('input', 'field search') as HTMLInputElement;
   searchInput.placeholder = t('captures.searchPlaceholder');
   searchInput.setAttribute('data-i18n-placeholder', 'captures.searchPlaceholder');
   const clearBtn = el('button', 'btn danger', t('captures.clear')) as HTMLButtonElement;
   clearBtn.setAttribute('data-i18n', 'captures.clear');
+  clearBtn.title = t('captures.clearShortcut');
+  clearBtn.setAttribute('data-i18n-title', 'captures.clearShortcut');
+  clearBtn.setAttribute('aria-keyshortcuts', 'Control+X');
   const exportBtn = el('button', 'btn', t('captures.export')) as HTMLButtonElement;
   exportBtn.setAttribute('data-i18n', 'captures.export');
   const pauseBtn = el('button', 'btn', t('captures.pause')) as HTMLButtonElement;
-  capturesView.appendChild(head('captures.title', 'captures.subtitle', searchInput, pauseBtn, exportBtn, clearBtn));
+  capturesView.appendChild(head('captures.title', 'captures.subtitle', columnsBtn, ruleSelect, searchInput, pauseBtn, exportBtn, clearBtn));
+
+  function renderColumnsMenu(): void {
+    columnsMenu.innerHTML = '';
+    for (const key of CAPTURE_COLUMN_KEYS) {
+      const label = el('label', 'column-option');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = captureColumns.includes(key);
+      checkbox.addEventListener('change', () => {
+        captureColumns = CAPTURE_COLUMN_KEYS.filter((candidate) =>
+          candidate === key ? checkbox.checked : captureColumns.includes(candidate)
+        );
+        saveCaptureColumns(captureColumns);
+        renderCaptureTable();
+      });
+      label.append(checkbox, document.createTextNode(t(`columns.${key}`)));
+      columnsMenu.appendChild(label);
+    }
+    const reset = el('button', 'btn sm', t('columns.reset'));
+    reset.setAttribute('data-i18n', 'columns.reset');
+    reset.addEventListener('click', () => {
+      captureColumns = DEFAULT_CAPTURE_COLUMNS.slice();
+      saveCaptureColumns(captureColumns);
+      renderColumnsMenu();
+      renderCaptureTable();
+    });
+    columnsMenu.appendChild(reset);
+  }
+
+  columnsBtn.addEventListener('click', () => {
+    const visible = columnsMenu.style.display === 'block';
+    if (visible) {
+      columnsMenu.style.display = 'none';
+      return;
+    }
+    renderColumnsMenu();
+    const rect = columnsBtn.getBoundingClientRect();
+    columnsMenu.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - 200))}px`;
+    columnsMenu.style.top = `${rect.bottom + 4}px`;
+    columnsMenu.style.display = 'block';
+  });
+
+  /** 用当前规则集重建下拉框；已删除规则若仍有抓包记录，也保留为可选项 */
+  function renderRuleFilter(): void {
+    const previous = selectedRule;
+    ruleSelect.innerHTML = '';
+    const all = el('option', undefined, t('captures.ruleFilterAll')) as HTMLOptionElement;
+    all.value = '';
+    ruleSelect.appendChild(all);
+    for (const rule of ruleOptions) {
+      if (!rule.enabled) continue;
+      const text = rule.raw.length > 48 ? `${rule.raw.slice(0, 48)}…` : rule.raw;
+      const option = el('option', undefined, `${rule.line}. ${rule.group ? `[${rule.group}] ` : ''}${text}`) as HTMLOptionElement;
+      option.value = rule.raw;
+      option.title = rule.raw;
+      ruleSelect.appendChild(option);
+    }
+    if (previous && !ruleOptions.some((rule) => rule.enabled && rule.raw === previous)) {
+      const legacy = el('option', undefined, previous) as HTMLOptionElement;
+      legacy.value = previous;
+      legacy.title = previous;
+      ruleSelect.appendChild(legacy);
+    }
+    ruleSelect.value = previous;
+  }
+
+  function applyRuleFilter(rule = ruleSelect.value): void {
+    clearCaptureSelection();
+    selectedRule = rule;
+    renderRuleFilter();
+    selectedId = undefined;
+    currentDetail = undefined;
+    detailTab = 'general';
+    renderDetail();
+    void refreshCaptures();
+  }
+
+  async function refreshRuleOptions(): Promise<void> {
+    try {
+      const data = await transport.getRules();
+      ruleOptions = data.rules || [];
+      renderRuleFilter();
+    } catch {
+      /* 控制台未连接时静默 */
+    }
+  }
+
+  ruleSelect.addEventListener('change', () => applyRuleFilter());
   const capturesLayout = el('div', 'captures-layout');
   const captureList = el('div', 'capture-list');
   const tableWrap = el('div', 'capture-table');
@@ -554,8 +988,38 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   const captureDetail = el('div', 'capture-detail');
   capturesLayout.append(captureList, captureDetail);
   capturesView.appendChild(capturesLayout);
+  capturesSplitter = createSplitter(capturesLayout, captureDetail, 'jproxy.capturesSplit', 0.54, 'left');
+
+  const selectionBar = el('div', 'selection-bar');
+  const selectionLabel = el('span');
+  const exportSelectedBtn = el('button', 'btn sm', t('captures.exportSelected')) as HTMLButtonElement;
+  const clearSelectedBtn = el('button', 'btn sm', t('captures.clear')) as HTMLButtonElement;
+  selectionBar.append(selectionLabel, el('span', 'spacer'), exportSelectedBtn, clearSelectedBtn);
+  selectionBar.style.display = 'none';
+  capturesView.insertBefore(selectionBar, capturesLayout);
+
+  function updateSelectionBar(): void {
+    const count = selectedRows.size;
+    selectionBar.style.display = count ? 'flex' : 'none';
+    selectionLabel.textContent = t('captures.selectedCount', { n: count });
+  }
+  exportSelectedBtn.addEventListener('click', () => void downloadHar(Array.from(selectedRows)));
+  clearSelectedBtn.addEventListener('click', () => {
+    clearCaptureSelection();
+    maybeRunPendingRefresh();
+  });
 
   let paused = false;
+  let draggingRows = false;
+  let dragMoved = false;
+  let dragModifiers = false;
+  let dragAnchorId = '';
+  let rowAnchorId = '';
+  let dragStartX = 0;
+  let dragStartY = 0;
+  const selectedRows = new Set<string>();
+  let menuOpen = false;
+  let refreshPending = false;
   const syncPause = () => {
     pauseBtn.textContent = t(paused ? 'captures.resume' : 'captures.pause');
   };
@@ -563,15 +1027,17 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     paused = !paused;
     syncPause();
   });
-  clearBtn.addEventListener('click', async () => {
+  const clearAllCaptures = async (): Promise<void> => {
+    clearCaptureSelection();
     await transport.clearCaptures();
     selectedId = undefined;
     await refreshCaptures();
     renderDetail();
-  });
-  exportBtn.addEventListener('click', async () => {
+  };
+  clearBtn.addEventListener('click', () => void clearAllCaptures());
+  async function downloadHar(ids?: string[]): Promise<void> {
     try {
-      const blob = await transport.exportHar(searchInput.value);
+      const blob = await transport.exportHar(searchInput.value, selectedRule, ids);
       const url = URL.createObjectURL(blob);
       const anchor = el('a');
       anchor.href = url;
@@ -581,16 +1047,160 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     } catch (err) {
       toast((err as Error).message, 'error');
     }
-  });
+  }
+  exportBtn.addEventListener('click', () => void downloadHar());
+
+  async function sendSelectionToAi(ids: string[]): Promise<void> {
+    if (!options.onSendToAi) return;
+    try {
+      const details = await Promise.all(ids.map((id) => transport.getCapture(id)));
+      const blocks = details.map((detail, index) =>
+        [
+          `### [${index + 1}] ${detail.method} ${detail.url} → ${detail.statusCode || 'ERR'}`,
+          `目标：${detail.upstreamUrl || detail.url}（IP ${detail.targetIp || '—'}，端口 ${detail.targetPort ?? '—'}）`,
+          `客户端：${detail.remoteIp || '—'}:${detail.clientPort ?? '—'}${detail.upstreamProxy ? ` · 代理 ${detail.upstreamProxy}` : ''}`,
+          `耗时：${detail.timing?.duration ?? 0} ms${detail.error ? `，错误：${detail.error}` : ''}`,
+          `请求头：\n${formatHeaders(detail.reqHeaders)}`,
+          `请求体：\n${clipText(detail.reqBody)}`,
+          `响应头：\n${formatHeaders(detail.resHeaders)}`,
+          `响应体：\n${clipText(detail.resBody)}`,
+          `命中规则：${detail.matchedRules.map((rule) => rule.raw).join(' | ') || '无'}`
+        ].join('\n')
+      );
+      const prompt = clipText(`请分析以下 jProxy 抓包请求：\n\n${blocks.join('\n\n---\n\n')}`, 30000);
+      await options.onSendToAi(prompt);
+      toast(t('captures.aiSent'), 'ok');
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
+  }
   searchInput.addEventListener('input', () => {
+    clearCaptureSelection();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => void refreshCaptures(), 200);
   });
 
+  function syncRowSelection(): void {
+    for (const row of Array.from(tableWrap.querySelectorAll<HTMLTableRowElement>('tbody tr[data-capture-id]'))) {
+      row.classList.toggle('row-selected', selectedRows.has(row.dataset.captureId!));
+    }
+    updateSelectionBar();
+  }
+
+  function clearCaptureSelection(): void {
+    if (!selectedRows.size) return;
+    selectedRows.clear();
+    syncRowSelection();
+  }
+
+  function maybeRunPendingRefresh(): void {
+    if (!refreshPending || draggingRows || menuOpen || selectedRows.size) return;
+    refreshPending = false;
+    void refreshCaptures();
+  }
+
+  function rowRange(anchorId: string, endId: string): string[] {
+    const rows = Array.from(tableWrap.querySelectorAll<HTMLTableRowElement>('tbody tr[data-capture-id]'));
+    const start = rows.findIndex((row) => row.dataset.captureId === anchorId);
+    const end = rows.findIndex((row) => row.dataset.captureId === endId);
+    if (start < 0 || end < 0) return [];
+    return rows.slice(Math.min(start, end), Math.max(start, end) + 1).map((row) => row.dataset.captureId!);
+  }
+
+  function openDetail(id: string): void {
+    if (selectedId === id) return;
+    selectedId = id;
+    currentDetail = undefined;
+    detailTab = 'general';
+    renderCaptureTable();
+    renderDetail();
+    void loadDetail(id);
+  }
+
+  function rowAtPoint(x: number, y: number): HTMLTableRowElement | undefined {
+    const node = document.elementFromPoint(x, y);
+    return (node as HTMLElement | null)?.closest?.('tr[data-capture-id]') as HTMLTableRowElement | undefined;
+  }
+
+  const onCapturePointerDown = (event: PointerEvent): void => {
+    if (event.button !== 0) return;
+    const row = (event.target as HTMLElement | null)?.closest?.('tr[data-capture-id]') as HTMLTableRowElement | null;
+    if (!row?.dataset.captureId) return;
+    event.preventDefault();
+    const id = row.dataset.captureId;
+    dragAnchorId = id;
+    dragStartX = event.clientX;
+    dragStartY = event.clientY;
+    dragMoved = false;
+    dragModifiers = event.ctrlKey || event.metaKey || event.shiftKey;
+    draggingRows = true;
+
+    if (event.shiftKey && rowAnchorId) {
+      selectedRows.clear();
+      for (const rangeId of rowRange(rowAnchorId, id)) selectedRows.add(rangeId);
+    } else if (event.ctrlKey || event.metaKey) {
+      if (selectedRows.has(id)) selectedRows.delete(id);
+      else selectedRows.add(id);
+      rowAnchorId = id;
+    } else {
+      selectedRows.clear();
+      selectedRows.add(id);
+      rowAnchorId = id;
+    }
+    syncRowSelection();
+    try {
+      tableWrap.setPointerCapture(event.pointerId);
+    } catch {
+      /* 某些宿主不支持 pointer capture，document 上的 pointerup 仍会兜底 */
+    }
+  };
+
+  const onCapturePointerMove = (event: PointerEvent): void => {
+    if (!draggingRows) return;
+    if (!dragMoved && Math.hypot(event.clientX - dragStartX, event.clientY - dragStartY) < 4) return;
+    dragMoved = true;
+    const row = rowAtPoint(event.clientX, event.clientY);
+    if (!row?.dataset.captureId) return;
+    if (event.ctrlKey || event.metaKey) {
+      selectedRows.add(row.dataset.captureId);
+    } else {
+      selectedRows.clear();
+      for (const id of rowRange(dragAnchorId, row.dataset.captureId)) selectedRows.add(id);
+    }
+    syncRowSelection();
+  };
+
+  const onCapturePointerUp = (): void => {
+    if (!draggingRows) return;
+    draggingRows = false;
+    if (!dragMoved && !dragModifiers) {
+      selectedRows.clear();
+      syncRowSelection();
+      openDetail(dragAnchorId);
+    }
+    maybeRunPendingRefresh();
+  };
+
+  const onCaptureSelectStart = (event: Event): void => event.preventDefault();
+  const onCaptureMouseDown = (event: MouseEvent): void => {
+    if (event.button === 0) event.preventDefault();
+  };
+  tableWrap.addEventListener('pointerdown', onCapturePointerDown);
+  document.addEventListener('pointermove', onCapturePointerMove);
+  document.addEventListener('pointerup', onCapturePointerUp);
+  document.addEventListener('pointercancel', onCapturePointerUp);
+  tableWrap.addEventListener('selectstart', onCaptureSelectStart);
+  tableWrap.addEventListener('mousedown', onCaptureMouseDown);
+
   async function refreshCaptures(): Promise<void> {
     if (paused) return;
+    // 行选中/拖拽/右键菜单期间不重建表格，避免选中状态被刷新冲掉
+    if (draggingRows || menuOpen || selectedRows.size) {
+      refreshPending = true;
+      return;
+    }
     try {
-      const data = await transport.getCaptures(searchInput.value);
+      const data = await transport.getCaptures(searchInput.value, selectedRule);
       captures = data.items;
       renderCaptureTable();
       capturePill.lastElementChild!.textContent = t('topbar.captures', { n: data.total });
@@ -600,6 +1210,17 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   }
 
   function renderCaptureTable(): void {
+    // 以滚动位置附近的行做锚点，新增抓包插入到顶部时视口不会跳动
+    const wrapTop = tableWrap.getBoundingClientRect().top;
+    const scrollTop = tableWrap.scrollTop;
+    let anchorId = '';
+    let anchorOffset = 0;
+    for (const row of Array.from(tableWrap.querySelectorAll<HTMLTableRowElement>('tbody tr[data-capture-id]'))) {
+      const rowTop = row.getBoundingClientRect().top - wrapTop;
+      if (rowTop > scrollTop + 4) break;
+      anchorId = row.dataset.captureId || '';
+      anchorOffset = scrollTop - rowTop;
+    }
     tableWrap.innerHTML = '';
     if (!captures.length) {
       const empty = el('div', 'empty');
@@ -610,40 +1231,103 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     const table = el('table');
     const thead = el('thead');
     const headRow = el('tr');
-    for (const title of ['thMethod', 'thStatus', 'thUrl', 'thType', 'thSize', 'thTime']) {
-      headRow.appendChild(el('th', undefined, t(`captures.${title}`)));
-    }
+    for (const key of captureColumns) headRow.appendChild(el('th', undefined, t(`columns.${key}`)));
     thead.appendChild(headRow);
     const tbody = el('tbody');
     for (const item of captures) {
       const row = el('tr');
+      row.dataset.captureId = item.id;
       if (item.id === selectedId) row.classList.add('selected');
-      const methodCell = el('td');
-      const method = el('span', `method ${item.method.toLowerCase()}`, item.method);
-      methodCell.appendChild(method);
-      const statusCell = el('td');
-      statusCell.appendChild(el('span', `status ${statusClass(item.statusCode)}`, item.error ? 'ERR' : String(item.statusCode || '—')));
-      const urlCell = el('td', 'url-cell');
-      const slash = item.url.indexOf('/', item.url.indexOf('://') + 3);
-      urlCell.innerHTML = `<span class="host">${escapeHtml(item.url.slice(0, slash))}</span>${escapeHtml(item.url.slice(slash))}`;
-      const typeCell = el('td', 'size-cell', item.mimeType.split(';')[0].replace(/^application\/(json|javascript)$/, '$1').trim() || (item.isHttps ? 'https' : 'http'));
-      const sizeCell = el('td', 'size-cell', formatSize(item.resBodySize));
-      const timeCell = el('td', 'time-cell', `${item.timing?.duration ?? 0} ms`);
-      row.append(methodCell, statusCell, urlCell, typeCell, sizeCell, timeCell);
-      row.addEventListener('click', () => {
-        if (selectedId === item.id) return;
-        selectedId = item.id;
-        currentDetail = undefined;
-        detailTab = 'general';
-        renderCaptureTable();
-        renderDetail();
-        void loadDetail(item.id);
-      });
+      if (selectedRows.has(item.id)) row.classList.add('row-selected');
+      for (const key of captureColumns) row.appendChild(captureCell(key, item));
       tbody.appendChild(row);
     }
     table.append(thead, tbody);
     tableWrap.appendChild(table);
+    const anchorRow = anchorId
+      ? tableWrap.querySelector<HTMLTableRowElement>(`tbody tr[data-capture-id="${anchorId}"]`)
+      : undefined;
+    tableWrap.scrollTop = anchorRow
+      ? Math.max(0, anchorRow.getBoundingClientRect().top - wrapTop + anchorOffset)
+      : scrollTop;
   }
+
+  // ───── 右键菜单：框选的请求行导出 / AI 分析 ─────
+  const contextMenu = el('div', 'context-menu');
+  contextMenu.style.display = 'none';
+  root.appendChild(contextMenu);
+
+  function closeContextMenu(): void {
+    contextMenu.style.display = 'none';
+    contextMenu.innerHTML = '';
+    menuOpen = false;
+    maybeRunPendingRefresh();
+  }
+
+  function selectedRowIds(target: EventTarget | null): string[] {
+    if (selectedRows.size) return Array.from(selectedRows);
+    const row = (target as HTMLElement | null)?.closest?.('tr[data-capture-id]') as HTMLTableRowElement | null;
+    return row?.dataset.captureId ? [row.dataset.captureId] : [];
+  }
+
+  function renderContextMenu(x: number, y: number, ids: string[]): void {
+    contextMenu.innerHTML = '';
+    contextMenu.appendChild(el('div', 'menu-title', t('captures.selectedCount', { n: ids.length })));
+    const exportItem = el('button', undefined, t('captures.exportSelected'));
+    exportItem.addEventListener('click', () => {
+      closeContextMenu();
+      void downloadHar(ids);
+    });
+    contextMenu.appendChild(exportItem);
+    if (options.onSendToAi) {
+      const aiItem = el('button', undefined, t('captures.aiAnalyze'));
+      aiItem.addEventListener('click', () => {
+        closeContextMenu();
+        void sendSelectionToAi(ids);
+      });
+      contextMenu.appendChild(aiItem);
+    }
+    contextMenu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - 190))}px`;
+    contextMenu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - (options.onSendToAi ? 100 : 60)))}px`;
+    contextMenu.style.display = 'block';
+    menuOpen = true;
+  }
+
+  tableWrap.addEventListener('contextmenu', (event) => {
+    const ids = selectedRowIds(event.target);
+    if (!ids.length) return;
+    event.preventDefault();
+    renderContextMenu(event.clientX, event.clientY, ids);
+  });
+  const onDocMouseDown = (event: MouseEvent) => {
+    if (menuOpen && !contextMenu.contains(event.target as Node)) closeContextMenu();
+    if (
+      columnsMenu.style.display === 'block' &&
+      !columnsMenu.contains(event.target as Node) &&
+      !columnsBtn.contains(event.target as Node)
+    ) {
+      columnsMenu.style.display = 'none';
+    }
+  };
+  const onDocKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape' && selectedRows.size) {
+      clearCaptureSelection();
+      maybeRunPendingRefresh();
+      return;
+    }
+    if (menuOpen && event.key === 'Escape') closeContextMenu();
+    if (event.key.toLowerCase() !== 'x' || !event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (view !== 'captures') return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+    event.preventDefault();
+    void clearAllCaptures();
+  };
+  document.addEventListener('mousedown', onDocMouseDown);
+  document.addEventListener('keydown', onDocKeyDown);
+  tableWrap.addEventListener('scroll', () => {
+    if (menuOpen) closeContextMenu();
+  });
 
   let detailTab: 'general' | 'request' | 'response' | 'rules' = 'general';
   let detailBodyMode: 'pretty' | 'raw' = 'pretty';
@@ -695,6 +1379,10 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       const rows: Array<[string, string]> = [
         [t('detail.httpVersion'), detail.httpVersion],
         [t('detail.remoteIp'), detail.remoteIp || '—'],
+        [t('columns.clientPort'), detail.clientPort ? String(detail.clientPort) : '—'],
+        [t('columns.target'), detail.upstreamUrl || detail.url],
+        [t('columns.targetIp'), detail.targetIp || '—'],
+        [t('columns.targetPort'), detail.targetPort ? String(detail.targetPort) : '—'],
         [t('detail.dns'), `${detail.timing.dns ?? 0} ms`],
         [t('detail.connect'), `${detail.timing.connect ?? 0} ms`],
         [t('detail.firstByte'), `${detail.timing.firstByte ?? 0} ms`],
@@ -717,13 +1405,18 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
         return;
       }
       for (const rule of detail.matchedRules) {
+        const row = el('div', 'rule-filter-row');
         const chip = el('span', 'rule-chip', rule.raw);
         chip.title = t('detail.lineTooltip', { line: rule.line });
         chip.addEventListener('click', () => {
           switchView('rules');
           editor?.goToLine(rule.line);
         });
-        body.appendChild(chip);
+        const onlyBtn = el('button', 'btn sm', t('captures.filterByRule')) as HTMLButtonElement;
+        onlyBtn.title = t('captures.filterByRule');
+        onlyBtn.addEventListener('click', () => applyRuleFilter(rule.raw));
+        row.append(chip, onlyBtn);
+        body.appendChild(row);
         if (rule.valueRefs.length) body.appendChild(el('div', 'sub', t('detail.valueRefs', { names: rule.valueRefs.join(', ') })));
       }
       return;
@@ -934,8 +1627,11 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     editor?.setIssues(issues);
     renderFoot();
     renderStatusHint();
+    simpleEditor?.refresh();
     renderSide();
+    renderRuleFilter();
     renderCaptureTable();
+    updateSelectionBar();
     renderDetail();
     renderDocs();
     void refreshStatus();
@@ -957,21 +1653,15 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     editor = createRuleEditor(editorHost, {
       value: '',
       operators,
-      onValidate: (raw) => transport.validateRules(raw).then((result) => localizeIssues(result.issues)),
-      onIssues: (next) => {
-        issues = next;
-        const errors = next.filter((issue) => issue.severity === 'error').length;
-        const warnings = next.length - errors;
-        statusText.innerHTML = '';
-        statusText.append(
-          el('span', errors ? 'err' : 'ok', errors ? t('rules.nErrors', { n: errors }) : t('rules.valid')),
-          errors || warnings ? el('span', warnings ? 'warn' : '', warnings ? t('rules.nWarnings', { n: warnings }) : '') : (el('span') as HTMLElement)
-        );
-        if (sideTab === 'issues') renderSide();
-      },
+      onValidate: (raw) => transport.validateRules(raw, rulesValues).then((result) => localizeIssues(result.issues)),
+      onIssues: applyIssues,
       onSave: () => void saveRules()
     });
+    simpleEditor = createSimpleRuleEditor(simpleHost, {
+      onChange: (next) => editor?.setValue(next)
+    });
     await loadRules();
+    setRuleMode('simple');
     renderDetail();
     switchView(view);
     pollTimer = setInterval(() => {
@@ -985,6 +1675,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       clearInterval(pollTimer);
       clearTimeout(searchTimer);
       clearTimeout(toastTimer);
+      clearTimeout(valuesValidateTimer);
       offLocale();
       offTheme();
       unwatchTheme();
@@ -992,7 +1683,18 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       unwatchSystemLocale();
       window.removeEventListener('jproxy:navigate', onNavigate);
       window.removeEventListener('jproxy:rules', onRules);
+      tableWrap.removeEventListener('pointerdown', onCapturePointerDown);
+      document.removeEventListener('pointermove', onCapturePointerMove);
+      document.removeEventListener('pointerup', onCapturePointerUp);
+      document.removeEventListener('pointercancel', onCapturePointerUp);
+      tableWrap.removeEventListener('selectstart', onCaptureSelectStart);
+      tableWrap.removeEventListener('mousedown', onCaptureMouseDown);
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onDocKeyDown);
       editor?.destroy();
+      simpleEditor?.destroy();
+      rulesSplitter?.destroy();
+      capturesSplitter?.destroy();
       root.innerHTML = '';
     }
   };

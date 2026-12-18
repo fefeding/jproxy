@@ -7,9 +7,10 @@
 
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { ProxyHandle } from '../types';
+import type { ProxyHandle, ProxyRule } from '../types';
 import type { RuleEngine } from '../rules/engine';
 import type { CaptureStore } from '../core/capture-store';
+import { captureToSummary } from '../core/capture-store';
 import { getPlugins } from '../plugin/index';
 import { PRODUCT_NAME } from '../core/constants';
 import { getOperatorReference, testPattern, validateRules } from '../rules';
@@ -64,6 +65,29 @@ function clampLimit(raw: string | null, fallback: number, max: number): number {
   return Math.min(max, Math.floor(value));
 }
 
+/** 供抓包页规则下拉框使用的轻量规则描述 */
+export interface RuleOption {
+  id: string;
+  line: number;
+  raw: string;
+  pattern: string;
+  group?: string;
+  enabled: boolean;
+  operators: string[];
+}
+
+function ruleOptions(rules: ProxyRule[]): RuleOption[] {
+  return rules.map((rule) => ({
+    id: rule.id,
+    line: rule.line,
+    raw: rule.raw,
+    pattern: rule.pattern,
+    group: rule.group,
+    enabled: rule.enabled,
+    operators: rule.operators.map((entry) => entry.name)
+  }));
+}
+
 export class ManageServer implements ProxyHandle {
   private readonly options: ManageServerOptions;
   private readonly server: http.Server;
@@ -98,12 +122,21 @@ export class ManageServer implements ProxyHandle {
     return this.options.engine.operatorNames().filter((name) => !builtin.has(name));
   }
 
+  private valueKeys(values: Record<string, string> = {}): string[] {
+    return Object.keys(values || {});
+  }
+
   /** 请求处理入口；独立 listen 与共享 listener 两条路径共用。 */
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const { pathname, searchParams } = url;
     try {
       if (req.method === 'OPTIONS') return sendJson(res, 204, {});
+      if (pathname === '/favicon.ico' && req.method === 'GET') {
+        res.writeHead(204, { 'cache-control': 'public, max-age=86400' });
+        res.end();
+        return;
+      }
       if ((pathname === '/' || pathname === '/index.html') && req.method === 'GET') {
         const body = Buffer.from(consoleHtml(), 'utf8');
         res.writeHead(200, {
@@ -132,7 +165,8 @@ export class ManageServer implements ProxyHandle {
           return sendJson(res, 200, {
             raw: set.raw,
             values: set.values,
-            validation: validateRules(set.raw, this.extraOperators())
+            rules: ruleOptions(set.rules),
+            validation: validateRules(set.raw, this.extraOperators(), this.valueKeys(set.values))
           });
         }
         if (req.method === 'PUT') {
@@ -144,7 +178,7 @@ export class ManageServer implements ProxyHandle {
           }
           if (typeof body.raw !== 'string') return sendJson(res, 400, { message: 'raw must be a string' });
           const values = body.values && typeof body.values === 'object' ? (body.values as Record<string, string>) : {};
-          const validation = validateRules(body.raw, this.extraOperators());
+          const validation = validateRules(body.raw, this.extraOperators(), this.valueKeys(values));
           if (!validation.ok) {
             return sendJson(res, 422, { message: '规则存在错误，未保存', validation });
           }
@@ -159,9 +193,10 @@ export class ManageServer implements ProxyHandle {
       }
 
       if (pathname === '/api/rules/validate' && req.method === 'POST') {
-        const body = JSON.parse(await readBody(req)) as { raw?: unknown };
+        const body = JSON.parse(await readBody(req)) as { raw?: unknown; values?: unknown };
         if (typeof body.raw !== 'string') return sendJson(res, 400, { message: 'raw must be a string' });
-        return sendJson(res, 200, validateRules(body.raw, this.extraOperators()));
+        const values = body.values && typeof body.values === 'object' ? (body.values as Record<string, string>) : {};
+        return sendJson(res, 200, validateRules(body.raw, this.extraOperators(), this.valueKeys(values)));
       }
 
       if (pathname === '/api/rules/test' && req.method === 'POST') {
@@ -206,24 +241,9 @@ export class ManageServer implements ProxyHandle {
         }
         if (req.method === 'GET') {
           const query = searchParams.get('q') || '';
+          const rule = searchParams.get('rule') || undefined;
           const limit = clampLimit(searchParams.get('limit'), 200, 500);
-          const list = this.options.captures.filter(query, limit).map((ctx) => ({
-            id: ctx.id,
-            startedAt: ctx.startedAt,
-            method: ctx.method,
-            url: ctx.url,
-            host: ctx.host,
-            path: ctx.path,
-            isHttps: ctx.isHttps,
-            isWebSocket: ctx.isWebSocket,
-            statusCode: ctx.statusCode,
-            error: ctx.error,
-            timing: ctx.timing,
-            matchedRules: ctx.matchedRules.map((rule) => rule.raw),
-            reqBodySize: ctx.reqBody?.length ?? 0,
-            resBodySize: ctx.resBody?.length ?? 0,
-            mimeType: ctx.resHeaders['content-type'] || ctx.reqHeaders['content-type'] || ''
-          }));
+          const list = this.options.captures.filter(query, limit, rule).map(captureToSummary);
           return sendJson(res, 200, { total: this.options.captures.size, items: list });
         }
       }
@@ -251,6 +271,11 @@ export class ManageServer implements ProxyHandle {
             statusCode: ctx.statusCode,
             statusMessage: ctx.statusMessage,
             remoteIp: ctx.remoteIp,
+            clientPort: ctx.clientPort,
+            targetIp: ctx.targetIp,
+            targetPort: ctx.targetPort,
+            upstreamUrl: ctx.upstreamUrl,
+            upstreamProxy: ctx.upstreamProxy,
             timing: ctx.timing,
             error: ctx.error,
             reqHeaders: ctx.reqHeaders,
@@ -275,7 +300,9 @@ export class ManageServer implements ProxyHandle {
 
       if (pathname === '/api/export' && req.method === 'GET') {
         const query = searchParams.get('q') || '';
-        const list = this.options.captures.filter(query, 500);
+        const rule = searchParams.get('rule') || undefined;
+        const ids = (searchParams.get('ids') || '').split(',').filter(Boolean);
+        const list = ids.length ? this.options.captures.pick(ids) : this.options.captures.filter(query, 500, rule);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         return sendDownload(res, `jproxy-${stamp}.har`, toHar(list));
       }

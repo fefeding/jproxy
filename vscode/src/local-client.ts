@@ -1,6 +1,7 @@
 /** 连接到已运行的 jProxy 实例（CLI 或其他编辑器扩展）的本地管理 API 客户端 */
 
 import http from 'node:http';
+import type { RuleOption } from '@jproxy/core/ui/console-app';
 
 export class LocalClientError extends Error {
   readonly status: number;
@@ -74,7 +75,7 @@ export class LocalClient {
     return this.call('GET', '/api/status');
   }
 
-  getRules(): Promise<{ raw: string; values: Record<string, string>; validation: unknown }> {
+  getRules(): Promise<{ raw: string; values: Record<string, string>; rules: RuleOption[]; validation: unknown }> {
     return this.call('GET', '/api/rules');
   }
 
@@ -82,8 +83,8 @@ export class LocalClient {
     return this.call('PUT', '/api/rules', { raw, values });
   }
 
-  validateRules(raw: string): Promise<unknown> {
-    return this.call('POST', '/api/rules/validate', { raw });
+  validateRules(raw: string, values?: Record<string, string>): Promise<unknown> {
+    return this.call('POST', '/api/rules/validate', { raw, values });
   }
 
   testPattern(pattern: string, url: string): Promise<{ matched: boolean }> {
@@ -98,9 +99,10 @@ export class LocalClient {
     return this.call('GET', '/api/plugins');
   }
 
-  getCaptures(query = '', limit = 200): Promise<{ total: number; items: unknown[] }> {
+  getCaptures(query = '', limit = 200, rule?: string): Promise<{ total: number; items: unknown[] }> {
     const search = new URLSearchParams();
     if (query) search.set('q', query);
+    if (rule) search.set('rule', rule);
     search.set('limit', String(limit));
     return this.call('GET', `/api/captures?${search.toString()}`);
   }
@@ -117,8 +119,13 @@ export class LocalClient {
     await this.call('DELETE', '/api/captures');
   }
 
-  async exportHar(query = ''): Promise<string> {
-    const response = await this.request('GET', `/api/export${query ? `?q=${encodeURIComponent(query)}` : ''}`);
+  async exportHar(query = '', rule?: string, ids?: string[]): Promise<string> {
+    const search = new URLSearchParams();
+    if (query) search.set('q', query);
+    if (rule) search.set('rule', rule);
+    if (ids?.length) search.set('ids', ids.join(','));
+    const suffix = search.toString();
+    const response = await this.request('GET', `/api/export${suffix ? `?${suffix}` : ''}`);
     if (response.status < 200 || response.status >= 300) throw new Error(response.text.slice(0, 200));
     return response.text;
   }

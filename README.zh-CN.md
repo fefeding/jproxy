@@ -73,11 +73,15 @@ await engine.applyResponse(ctx);
 
 ## 规则语法
 
-与 whistle 一样：**匹配模式 + 一个或多个 `operator://value`**，支持 `#` 注释、`!` 禁用、`@group` 分组。
+与 whistle 一样：**匹配模式 + 一个或多个 `operator://value`**，支持 `#` 注释、`!` 禁用、`@group` 分组。目标地址也可以直接写裸地址或 URL（等价 `target://`），路径会沿用原请求路径。
 
 ````txt
 # 精确域名 + 路径
 api.example.com/v1/*  resHeaders://{"x-env":"test"}  resBody://{mockJson}
+
+# 直接转发到上游（裸地址 / URL 均可）
+test.example.com/jv/*  127.0.0.1:8080
+other.example.com/*  http://127.0.0.1:8080  reqHeaders://x-forwarded-proto=https
 
 # 通配符域名
 *.example.com  proxy://127.0.0.1:8888
@@ -96,10 +100,13 @@ api.example.com/v1/*  resHeaders://{"x-env":"test"}  resBody://{mockJson}
 
 | 操作符 | 作用 |
 | --- | --- |
+| `target` | 转发到上游目标；裸地址 `127.0.0.1:8080` 等价于 `target://127.0.0.1:8080` |
+| `excludeFilter` | 命中指定模式时跳过整条规则（whistle 兼容） |
 | `host` / `realIp` | 改写 Host / X-Forwarded-For |
 | `proxy` | 转发到另一台上游代理（HTTP CONNECT 链） |
 | `method` / `urlParams` | 改写方法与查询参数 |
 | `reqHeaders` / `resHeaders` | 改写请求/响应头（JSON 或 `Key: value` 文本） |
+| `resCookies` | 写入响应 `Set-Cookie`（支持 `{valueName}`） |
 | `reqBody` / `resBody` | 替换请求/响应体 |
 | `reqReplace` / `resReplace` | 正则替换，格式 `/regex/flags=replacement` |
 | `statusCode` | 改写响应码 |
@@ -109,6 +116,8 @@ api.example.com/v1/*  resHeaders://{"x-env":"test"}  resBody://{mockJson}
 | `file` | 用本地文件直接响应 |
 | `log` | 写入抓包日志与控制台 |
 | `script` | 调用插件注册的脚本钩子 |
+
+控制台的规则页提供「简单配置 / 高级配置」两个 tab：简单配置用表单编辑常用字段（匹配模式、目标、头、状态码、响应体等），高级配置保留完整文本编辑；两者共享同一份规则与校验流程，切换不会丢失内容。
 
 规则匹配优先级：`exact > wildcard > regexp > path > all`；同级按文件行号，低优先级先应用，因此更具体的规则可覆盖通用规则。
 

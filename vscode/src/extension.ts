@@ -11,6 +11,7 @@ import {
   ensureCA,
   defaultRulesComment,
   captureToSummary,
+  parseRules,
   getOperatorReference,
   getPlugins,
   toHar,
@@ -30,9 +31,11 @@ import {
   watchRulesFile
 } from '@jproxy/core';
 import type { CaptureSummary, InstanceInfo, RuleValidation } from '@jproxy/core';
+import type { RuleOption } from '@jproxy/core/ui/console-app';
 import { getLocale, setLocale, t } from '@jproxy/core/ui/i18n';
 import type { HostMessage, HostRequest, HostStatus, NavigateRequest, WebviewMessage } from './protocol';
 import { LocalClient } from './local-client';
+import { sendToAiChat } from './chat-bridge';
 
 const VIEW_TYPE = 'jproxy.dashboard';
 const captures = new CaptureStore();
@@ -173,12 +176,26 @@ type TreeNode = CaptureItem | ActionItem | CapturesGroupItem;
 
 const CAPTURES_GROUP: CapturesGroupItem = { kind: 'captures' };
 
-async function captureList(limit: number): Promise<{ total: number; items: CaptureSummary[] }> {
+async function captureList(limit: number, rule?: string): Promise<{ total: number; items: CaptureSummary[] }> {
   if (sharedClient) {
-    const data = await sharedClient.getCaptures('', limit);
+    const data = await sharedClient.getCaptures('', limit, rule);
     return { total: data.total, items: data.items as CaptureSummary[] };
   }
-  return { total: captures.size, items: captures.list(limit).map(captureToSummary) };
+  return { total: captures.size, items: captures.filter('', limit, rule).map(captureToSummary) };
+}
+
+/** 本地实例未加载时也从已保存规则生成下拉框数据 */
+async function localRuleOptions(): Promise<RuleOption[]> {
+  const { raw } = await currentRules();
+  return parseRules(raw, 'default', new Set(extraOperators())).rules.map((rule) => ({
+    id: rule.id,
+    line: rule.line,
+    raw: rule.raw,
+    pattern: rule.pattern,
+    group: rule.group,
+    enabled: rule.enabled,
+    operators: rule.operators.map((entry) => entry.name)
+  }));
 }
 
 class CaptureTreeProvider implements vscode.TreeDataProvider<TreeNode> {
@@ -317,7 +334,7 @@ function postCaptures(): void {
 function postRules(): void {
   void currentRules()
     .then(({ raw, values }) => {
-      post({ kind: 'push', type: 'rules', raw, values, validation: validateRules(raw, extraOperators()) });
+      post({ kind: 'push', type: 'rules', raw, values, validation: validateRules(raw, extraOperators(), Object.keys(values)) });
     })
     .catch(() => undefined);
 }
@@ -621,7 +638,7 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
       return client.saveRules(request.raw, request.values);
     }
     case 'validateRules':
-      return client.validateRules(request.raw);
+      return client.validateRules(request.raw, request.values);
     case 'testPattern':
       return client.testPattern(request.pattern, request.url);
     case 'getOperators':
@@ -629,7 +646,7 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
     case 'getPlugins':
       return client.getPlugins();
     case 'getCaptures':
-      return client.getCaptures(request.query, 200);
+      return client.getCaptures(request.query, 200, request.rule);
     case 'getCapture':
       return client.getCapture(request.id2);
     case 'deleteCapture': {
@@ -645,7 +662,7 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
       return result ?? { ok: true };
     }
     case 'exportHar':
-      return client.exportHar(request.query);
+      return client.exportHar(request.query, request.rule, request.ids);
     case 'startProxy':
       return statusPayload();
     case 'stopProxy':
@@ -667,10 +684,15 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       return statusPayload();
     case 'getRules': {
       const { raw, values } = await currentRules();
-      return { raw, values, validation: validateRules(raw, extraOperators()) };
+      return {
+        raw,
+        values,
+        rules: await localRuleOptions(),
+        validation: validateRules(raw, extraOperators(), Object.keys(values))
+      };
     }
     case 'saveRules': {
-      const validation = validateRules(request.raw, extraOperators());
+      const validation = validateRules(request.raw, extraOperators(), Object.keys(request.values || {}));
       if (!validation.ok) {
         const error = new Error(t('vscode.rulesNotSaved')) as Error & { validation?: typeof validation };
         error.validation = validation;
@@ -681,7 +703,7 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       return { ok: true, validation };
     }
     case 'validateRules':
-      return validateRules(request.raw, extraOperators());
+      return validateRules(request.raw, extraOperators(), Object.keys(request.values || {}));
     case 'testPattern': {
       let matched = false;
       try {
@@ -696,7 +718,7 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
     case 'getPlugins':
       return pluginPayload();
     case 'getCaptures':
-      return captureList(200);
+      return captureList(200, request.rule);
     case 'getCapture': {
       const ctx = captures.get(request.id2);
       if (!ctx) throw new Error('capture not found');
@@ -710,6 +732,11 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
         statusCode: ctx.statusCode,
         statusMessage: ctx.statusMessage,
         remoteIp: ctx.remoteIp,
+        clientPort: ctx.clientPort,
+        targetIp: ctx.targetIp,
+        targetPort: ctx.targetPort,
+        upstreamUrl: ctx.upstreamUrl,
+        upstreamProxy: ctx.upstreamProxy,
         timing: ctx.timing,
         error: ctx.error,
         reqHeaders: ctx.reqHeaders,
@@ -739,7 +766,7 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       postCaptures();
       return { ok: true };
     case 'exportHar':
-      return toHar(captures.filter(request.query, 500));
+      return toHar(request.ids?.length ? captures.pick(request.ids) : captures.filter(request.query, 500, request.rule));
     case 'startProxy':
       await startProxy(statusBar);
       return statusPayload();
@@ -800,6 +827,14 @@ function showDashboard(context: vscode.ExtensionContext, nav?: NavigateRequest):
           postCaptures();
           postStatus();
           flushNavigation();
+          return;
+        }
+        if (message.kind === 'aiChat') {
+          try {
+            await sendToAiChat(message.text);
+          } catch (err) {
+            void vscode.window.showErrorMessage(`jProxy: ${(err as Error).message}`);
+          }
           return;
         }
         setLocale(message.locale);

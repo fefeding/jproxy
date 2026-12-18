@@ -1,4 +1,5 @@
 import type { CaptureSummary, RuleValidation } from '@jproxy/core';
+import type { RuleOption } from '@jproxy/core/ui/console-app';
 
 /**
  * VSCode 面板通信协议（请求/响应 + 推送）。
@@ -9,15 +10,15 @@ export type HostRequest =
   | { id: number; method: 'getStatus' }
   | { id: number; method: 'getRules' }
   | { id: number; method: 'saveRules'; raw: string; values: Record<string, string> }
-  | { id: number; method: 'validateRules'; raw: string }
+  | { id: number; method: 'validateRules'; raw: string; values?: Record<string, string> }
   | { id: number; method: 'testPattern'; pattern: string; url: string }
   | { id: number; method: 'getOperators' }
   | { id: number; method: 'getPlugins' }
-  | { id: number; method: 'getCaptures'; query: string }
+  | { id: number; method: 'getCaptures'; query: string; rule?: string }
   | { id: number; method: 'getCapture'; id2: string }
   | { id: number; method: 'deleteCapture'; id2: string }
   | { id: number; method: 'clearCaptures' }
-  | { id: number; method: 'exportHar'; query: string }
+  | { id: number; method: 'exportHar'; query: string; rule?: string; ids?: string[] }
   | { id: number; method: 'startProxy' }
   | { id: number; method: 'stopProxy' }
   | { id: number; method: 'installCa' };
@@ -53,9 +54,11 @@ export type HostPush =
 
 /** Webview 初始化完成，宿主可安全推送导航状态 */
 export type WebviewReady = { kind: 'ready' };
+/** Webview 请求把选中的抓包内容送入内置 AI 对话 */
+export type WebviewAiChat = { kind: 'aiChat'; text: string };
 
 /** Webview → 宿主 */
-export type WebviewMessage = HostRequest | WebviewLocale | WebviewReady;
+export type WebviewMessage = HostRequest | WebviewLocale | WebviewReady | WebviewAiChat;
 
 /** 宿主 → Webview */
 export type HostMessage = HostResponse | HostPush;
@@ -82,6 +85,7 @@ export interface HostStatus {
 export interface HostRulesPayload {
   raw: string;
   values: Record<string, string>;
+  rules: RuleOption[];
   validation: RuleValidation;
 }
 

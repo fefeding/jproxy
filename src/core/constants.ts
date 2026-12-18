@@ -10,6 +10,8 @@ export const DEFAULT_VALUES_NAME = 'values.json';
 
 /** 内置操作符列表，供 UI 提示与文档生成 */
 export const BUILTIN_OPERATORS = [
+  'target',
+  'excludeFilter',
   'host',
   'realIp',
   'proxy',
@@ -17,6 +19,7 @@ export const BUILTIN_OPERATORS = [
   'urlParams',
   'reqHeaders',
   'resHeaders',
+  'resCookies',
   'reqBody',
   'resBody',
   'reqReplace',

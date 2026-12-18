@@ -1,7 +1,7 @@
 import { mountConsole } from '@jproxy/core/ui/console-app';
 import { consoleStyles, editorStyles } from '@jproxy/core/ui/styles';
 import { getLocale, subscribeLocale, t } from '@jproxy/core/ui/i18n';
-import type { CaptureDetail, CaptureSummary, ConsoleTransport, OperatorRef, PluginInfo } from '@jproxy/core/ui/console-app';
+import type { CaptureDetail, CaptureSummary, ConsoleTransport, OperatorRef, PluginInfo, RuleOption } from '@jproxy/core/ui/console-app';
 import type { RuleValidation } from '@jproxy/core';
 import type { HostMessage, HostRequest, WebviewMessage } from '../protocol';
 
@@ -29,8 +29,8 @@ type StripId<T> = T extends { id: number } ? Omit<T, 'id'> : never;
 type ArgsOf<M extends HostRequest['method']> = Extract<StripId<HostRequest>, { method: M }>;
 type ResultOf<M extends HostRequest['method']> = M extends 'getStatus'
   ? Record<string, unknown>
-  : M extends 'getRules'
-    ? { raw: string; values: Record<string, string>; validation: RuleValidation }
+    : M extends 'getRules'
+      ? { raw: string; values: Record<string, string>; rules: RuleOption[]; validation: RuleValidation }
     : M extends 'saveRules'
       ? { ok: boolean; validation: RuleValidation }
       : M extends 'validateRules'
@@ -93,11 +93,11 @@ const transport: ConsoleTransport = {
   getStatus: () => call({ method: 'getStatus' }),
   getRules: () => call({ method: 'getRules' }),
   saveRules: (raw, values) => call({ method: 'saveRules', raw, values }),
-  validateRules: (raw) => call({ method: 'validateRules', raw }),
+  validateRules: (raw, values) => call({ method: 'validateRules', raw, values }),
   testPattern: (pattern, url) => call({ method: 'testPattern', pattern, url }),
   getOperators: () => call({ method: 'getOperators' }),
   getPlugins: () => call({ method: 'getPlugins' }),
-  getCaptures: (query) => call({ method: 'getCaptures', query }),
+  getCaptures: (query, rule) => call({ method: 'getCaptures', query, rule }),
   getCapture: (id) => call({ method: 'getCapture', id2: id }),
   deleteCapture: async (id) => {
     await call({ method: 'deleteCapture', id2: id });
@@ -105,15 +105,19 @@ const transport: ConsoleTransport = {
   clearCaptures: async () => {
     await call({ method: 'clearCaptures' });
   },
-  exportHar: async (query) => {
-    const text = await call({ method: 'exportHar', query });
+  exportHar: async (query, rule, ids) => {
+    const text = await call({ method: 'exportHar', query, rule, ids });
     return new Blob([text], { type: 'application/json' });
   },
   installCa: () => call({ method: 'installCa' })
 };
 
 const root = document.getElementById('root')!;
-mountConsole(root, { transport, compact: true });
+mountConsole(root, {
+  transport,
+  compact: true,
+  onSendToAi: (text) => api.postMessage({ kind: 'aiChat', text })
+});
 
 // 界面语言变化时通知宿主，让状态栏与树视图同步切换文案
 const notifyLocale = () => api.postMessage({ kind: 'locale', locale: getLocale() });

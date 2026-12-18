@@ -9,6 +9,26 @@ export function requestId(): string {
 }
 
 /**
+ * 判断 authority（host 或 host:port）是否指向本机上的 jProxy 管理站点。
+ * 控制台与代理共用端口，命中即表示请求在访问控制台自身（含 favicon 等资源）。
+ */
+export function isManagementAuthority(authority: string | undefined, managePort: number): boolean {
+  if (!authority || !Number.isFinite(managePort) || managePort <= 0) return false;
+  let host: string;
+  let port: number;
+  try {
+    const url = new URL(`http://${authority.replace(/\/$/, '')}/`);
+    host = url.hostname;
+    port = url.port ? Number(url.port) : 80;
+  } catch {
+    return false;
+  }
+  if (port !== managePort) return false;
+  const normalized = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/^::ffff:/, '');
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
+}
+
+/**
  * 解析头信息文本。支持 JSON 对象与逐行 `Key: value` 两种写法，
  * 同时兼容 whistle 的 `key=value` 简写。
  */

@@ -297,7 +297,7 @@ export class ForwardProxy implements ProxyHandle {
       const targetUrl = ctx.upstreamUrl || ctx.url;
       const target = new URL(targetUrl);
       target.protocol = isHttps || target.protocol === 'wss:' ? 'wss:' : 'ws:';
-      const socket = await connectUpstream(target.toString(), ctx.upstreamProxy || this.options.upstreamProxy);
+      const socket = await connectUpstream(target.toString(), ctx.upstreamProxy || this.options.upstreamProxy, ctx);
       const host = ctx.reqHeaders.host || target.host;
       const headers = { ...ctx.reqHeaders, host };
       const lines = [

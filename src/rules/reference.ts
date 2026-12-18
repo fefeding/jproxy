@@ -21,6 +21,9 @@ const EN: Record<string, { description: string; syntax?: string }> = {
   host: { description: 'Rewrite the upstream Host header' },
   realIp: { description: 'Set X-Forwarded-For and X-Real-IP' },
   proxy: { description: 'Forward the request to another upstream HTTP proxy' },
+  target: { description: 'Forward to an upstream target; bare host:port is accepted', syntax: 'target://host:port or http://host:port' },
+  excludeFilter: { description: 'Skip the whole rule when the URL matches the pattern', syntax: 'excludeFilter://*/path/*' },
+  resCookies: { description: 'Write Set-Cookie on the response', syntax: 'resCookies://{"name":"value"} or {valueName}' },
   method: { description: 'Rewrite the request method' },
   urlParams: { description: 'Append query parameters' },
   reqHeaders: { description: 'Rewrite request headers; JSON or key: value text' },
@@ -40,6 +43,18 @@ const EN: Record<string, { description: string; syntax?: string }> = {
 };
 
 const REFERENCE: Record<string, Omit<OperatorReference, 'name' | 'descriptionEn' | 'syntaxEn'>> = {
+  target: {
+    description: '把请求转发到上游目标；可直接写裸地址，等价 target://host:port',
+    syntax: 'target://host:port 或 http://host:port',
+    example: 'target://127.0.0.1:8080',
+    phase: 'request'
+  },
+  excludeFilter: {
+    description: 'URL 命中该模式时跳过整条规则（whistle 兼容）',
+    syntax: 'excludeFilter://*/path/*',
+    example: 'excludeFilter://*/zzt/fcgi',
+    phase: 'both'
+  },
   host: {
     description: '改写发往上游的 Host 头',
     syntax: 'host://hostname[:port]',
@@ -75,6 +90,12 @@ const REFERENCE: Record<string, Omit<OperatorReference, 'name' | 'descriptionEn'
     syntax: 'reqHeaders://{"k":"v"}',
     example: 'reqHeaders://{"Authorization":"Bearer test"}',
     phase: 'request'
+  },
+  resCookies: {
+    description: '写入响应 Cookie（兼容 whistle 的 resCookies）',
+    syntax: 'resCookies://{"name":"value"} 或 {valueName}',
+    example: 'resCookies://{"token":"abc"}',
+    phase: 'response'
   },
   resHeaders: {
     description: '改写响应头；支持 JSON 或 key: value 文本',

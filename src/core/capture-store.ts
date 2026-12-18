@@ -1,6 +1,17 @@
 /** 抓包记录环形缓冲区 @module core/capture-store */
 
 import type { RequestContext } from '../types';
+import { isManagementAuthority } from './util';
+
+/** 抓包上下文是否指向当前管理站点：这类请求应被排除，避免控制台自身流量污染列表。 */
+export function isManagementCapture(ctx: RequestContext, managePort: number): boolean {
+  if (!managePort) return false;
+  try {
+    return isManagementAuthority(new URL(ctx.url).host, managePort);
+  } catch {
+    return isManagementAuthority(ctx.host, managePort);
+  }
+}
 
 export type CaptureJson = Omit<RequestContext, 'reqBody' | 'resBody' | 'matchedRules'> & {
   reqBody: string;
@@ -11,7 +22,24 @@ export type CaptureJson = Omit<RequestContext, 'reqBody' | 'resBody' | 'matchedR
 /** 列表用的轻量摘要，不含 body */
 export type CaptureSummary = Pick<
   RequestContext,
-  'id' | 'startedAt' | 'method' | 'url' | 'host' | 'path' | 'isHttps' | 'statusCode' | 'isWebSocket' | 'error' | 'timing'
+  | 'id'
+  | 'startedAt'
+  | 'method'
+  | 'url'
+  | 'host'
+  | 'path'
+  | 'isHttps'
+  | 'statusCode'
+  | 'isWebSocket'
+  | 'error'
+  | 'timing'
+  | 'httpVersion'
+  | 'remoteIp'
+  | 'clientPort'
+  | 'targetIp'
+  | 'targetPort'
+  | 'upstreamUrl'
+  | 'upstreamProxy'
 > & {
   matchedRules: string[];
   reqBodySize: number;
@@ -45,6 +73,13 @@ export function captureToSummary(ctx: RequestContext): CaptureSummary {
     isWebSocket: ctx.isWebSocket,
     error: ctx.error,
     timing: ctx.timing,
+    httpVersion: ctx.httpVersion,
+    remoteIp: ctx.remoteIp,
+    clientPort: ctx.clientPort,
+    targetIp: ctx.targetIp,
+    targetPort: ctx.targetPort,
+    upstreamUrl: ctx.upstreamUrl,
+    upstreamProxy: ctx.upstreamProxy,
     matchedRules: ctx.matchedRules.map((rule) => rule.raw),
     reqBodySize: ctx.reqBody?.length ?? 0,
     resBodySize: ctx.resBody?.length ?? 0,
@@ -78,15 +113,27 @@ export class CaptureStore {
     return this.items.slice(-limit).reverse();
   }
 
-  /** 按关键字过滤（URL / 方法 / 状态码 / 命中规则 / 错误） */
-  filter(query: string, limit = 200): RequestContext[] {
+  /**
+   * 按关键字过滤（URL / 方法 / 状态码 / 命中规则 / 错误）。
+   * rule 为规则原文时只保留命中该规则的记录（按 raw 精确匹配，避免同名子串误伤）。
+   */
+  filter(query: string, limit = 200, rule?: string): RequestContext[] {
     const keyword = query.trim().toLowerCase();
-    const source = keyword ? this.items.filter((ctx) => matchesQuery(ctx, keyword)) : this.items;
+    const targetRule = rule?.trim();
+    const source = this.items.filter((ctx) => {
+      if (targetRule && !ctx.matchedRules.some((matched) => matched.raw === targetRule)) return false;
+      return !keyword || matchesQuery(ctx, keyword);
+    });
     return source.slice(-limit).reverse();
   }
 
   get(id: string): RequestContext | undefined {
     return this.index.get(id);
+  }
+
+  /** 按 id 列表取回抓包（保持传入顺序，忽略已淘汰的 id） */
+  pick(ids: string[]): RequestContext[] {
+    return ids.map((id) => this.index.get(id)).filter((ctx): ctx is RequestContext => !!ctx);
   }
 
   remove(id: string): boolean {

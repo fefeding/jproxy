@@ -1,5 +1,6 @@
 /** 请求上下文构造工具 @module proxy/context */
 
+import net from 'node:net';
 import type { RequestContext } from '../types';
 import { lowerHeaders, requestId } from '../core/util';
 
@@ -17,10 +18,14 @@ export interface ContextInit {
 export function createRequestContext(init: ContextInit): RequestContext {
   let path = '/';
   let host = '';
+  let targetIp: string | undefined;
+  let targetPort: number | undefined;
   try {
     const url = new URL(init.url);
     path = `${url.pathname}${url.search}`;
     host = url.host;
+    if (net.isIP(url.hostname)) targetIp = url.hostname;
+    targetPort = Number(url.port) || (url.protocol === 'https:' || url.protocol === 'wss:' ? 443 : 80);
   } catch {
     host = String(init.reqHeaders.host || '');
   }
@@ -43,7 +48,9 @@ export function createRequestContext(init: ContextInit): RequestContext {
     meta: {},
     isWebSocket: init.isWebSocket,
     remoteIp: init.remoteIp,
-    clientPort: init.clientPort
+    clientPort: init.clientPort,
+    targetIp,
+    targetPort
   };
 }
 

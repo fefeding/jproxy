@@ -72,8 +72,15 @@ export function connectViaProxy(proxy: string, targetHost: string, targetPort: n
   });
 }
 
+/** 记录实际连接的对端地址，供抓包列表的「目标 IP / 端口」列展示 */
+function rememberTarget(ctx: RequestContext | undefined, socket: net.Socket | undefined): void {
+  if (!ctx || !socket) return;
+  if (socket.remoteAddress) ctx.targetIp = socket.remoteAddress;
+  if (socket.remotePort) ctx.targetPort = socket.remotePort;
+}
+
 /** 直连目标（可选经代理）建立 TCP 隧道，供 WebSocket / 纯 TCP 使用 */
-export function connectUpstream(targetUrl: string, upstreamProxy?: string): Promise<net.Socket> {
+export function connectUpstream(targetUrl: string, upstreamProxy?: string, ctx?: RequestContext): Promise<net.Socket> {
   const url = new URL(targetUrl);
   const port = Number(url.port) || (url.protocol === 'wss:' || url.protocol === 'https:' ? 443 : 80);
   if (upstreamProxy) return connectViaProxy(upstreamProxy, url.hostname, port);
@@ -82,6 +89,7 @@ export function connectUpstream(targetUrl: string, upstreamProxy?: string): Prom
     socket.once('error', reject);
     socket.once('connect', () => {
       socket.off('error', reject);
+      rememberTarget(ctx, socket);
       resolve(socket);
     });
   });
@@ -214,7 +222,10 @@ export async function requestUpstream(
         headers,
         rejectUnauthorized: options.rejectUnauthorized ?? false
       },
-      (res) => collect(res, resolve, reject)
+      (res) => {
+        rememberTarget(ctx, res.socket);
+        collect(res, resolve, reject);
+      }
     );
     req.on('error', reject);
     req.end(body);

@@ -4,8 +4,8 @@
  * @module rules/engine
  */
 
-import type { JProxyPlugin, Operator, OperatorApi, RequestContext, RuleSet, ScriptHandler } from '../types';
-import { parseRules } from './parser';
+import type { JProxyPlugin, Operator, OperatorApi, ProxyRule, RequestContext, RuleSet, ScriptHandler } from '../types';
+import { parseRules, wildcardToRegExp } from './parser';
 import { matchRules } from './matcher';
 import { createBuiltinOperators, registerScriptHandler } from './operators';
 import { resolveValue } from '../core/util';
@@ -90,6 +90,26 @@ export class RuleEngine {
     };
   }
 
+  /** excludeFilter://pattern 命中时整条规则不生效（whistle 兼容） */
+  private isExcluded(rule: ProxyRule, ctx: RequestContext): boolean {
+    const filters = rule.operators.filter((entry) => entry.name === 'excludeFilter');
+    if (!filters.length) return false;
+    const url = ctx.url.split(/[?#]/)[0];
+    let pathname = '';
+    try {
+      pathname = new URL(ctx.url).pathname;
+    } catch {
+      /* 非完整 URL 时只按原 URL 匹配 */
+    }
+    for (const entry of filters) {
+      const pattern = resolveValue(entry.value, this.ruleSet.values).trim();
+      if (!pattern) continue;
+      const target = pattern.startsWith('/') ? pathname : url;
+      if (wildcardToRegExp(pattern, false).test(target)) return true;
+    }
+    return false;
+  }
+
   /**
    * 执行请求阶段操作符。命中规则按优先级从低到高应用，
    * 因此更具体的规则可以覆盖通用规则的设置。
@@ -98,6 +118,7 @@ export class RuleEngine {
     ctx.matchedRules = this.match(ctx.url);
     for (let i = ctx.matchedRules.length - 1; i >= 0; i--) {
       const rule = ctx.matchedRules[i];
+      if (this.isExcluded(rule, ctx)) continue;
       for (const entry of rule.operators) {
         const operator = this.operators.get(entry.name);
         if (!operator?.onRequest) continue;
@@ -110,6 +131,7 @@ export class RuleEngine {
   async applyResponse(ctx: RequestContext): Promise<void> {
     for (let i = ctx.matchedRules.length - 1; i >= 0; i--) {
       const rule = ctx.matchedRules[i];
+      if (this.isExcluded(rule, ctx)) continue;
       for (const entry of rule.operators) {
         const operator = this.operators.get(entry.name);
         if (!operator?.onResponse) continue;

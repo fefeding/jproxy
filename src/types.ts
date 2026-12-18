@@ -62,6 +62,9 @@ export interface RequestContext {
   statusMessage?: string;
   remoteIp?: string;
   clientPort?: number;
+  /** 实际连接到的目标 IP / 端口（未建立上游连接时为空） */
+  targetIp?: string;
+  targetPort?: number;
   matchedRules: ProxyRule[];
   /** 规则改写的目标地址 */
   upstreamUrl?: string;
