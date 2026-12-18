@@ -174,7 +174,9 @@ input.field:focus{border-color:var(--jp-accent)}
 .capture-table tr{cursor:pointer}
 .capture-table tr:hover td{background:var(--jp-panel-2)}
 .capture-table tr.selected td{background:var(--jp-accent-soft)}
-.capture-table tr.row-selected td{background:var(--jp-accent-soft);box-shadow:inset 0 0 0 1px var(--jp-accent)}
+.capture-table tr.row-selected{background:var(--jp-accent-soft)}
+.capture-table tr.row-selected td{background:transparent}
+.capture-table tr.row-selected td:first-child{box-shadow:inset 3px 0 0 var(--jp-accent)}
 .context-menu{position:fixed;z-index:1000;min-width:180px;padding:4px;border-radius:8px;border:1px solid var(--jp-border);background:var(--jp-panel-2);box-shadow:0 10px 30px rgba(0,0,0,.35)}
 .context-menu .menu-title{padding:6px 10px;margin-bottom:4px;border-bottom:1px solid var(--jp-border);color:var(--jp-muted);font-size:11.5px}
 .context-menu button{display:block;width:100%;padding:7px 10px;border:0;border-radius:5px;background:transparent;color:var(--jp-fg);font-size:12.5px;text-align:left;cursor:pointer;white-space:nowrap}
