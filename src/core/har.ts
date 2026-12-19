@@ -3,22 +3,41 @@
  * @module core/har
  */
 
-import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { RequestContext } from '../types';
 
 /**
- * 版本号唯一由根 package.json 提供；dist 和 src 运行时目录不同，所以依次尝试。
- * 仅在 package.json 不可读（例如裁剪后的发布包）时回退到常量。
+ * 版本号唯一由 package.json 提供；源码、库 dist 与 VS Code CJS bundle 的目录不同，依次尝试。
+ * 注意：不能在模块顶层调用 createRequire(import.meta.url)——esbuild 打成 CJS 后 import.meta
+ * 是空对象，createRequire(undefined) 会在模块加载时抛错，导致整个扩展激活失败。
  */
-const requireFromModule = createRequire(import.meta.url);
 const FALLBACK_VERSION = '0.1.1';
 let cachedVersion: string | undefined;
 
+function moduleDir(): string {
+  try {
+    const url = (import.meta as unknown as { url?: string }).url;
+    if (url) return path.dirname(fileURLToPath(url));
+  } catch {
+    // CJS bundle 下 import.meta 被替换为空对象
+  }
+  // esbuild 的 CJS 输出里 __filename 可用，作为 ESM 之外的兜底
+  if (typeof __filename === 'string') return path.dirname(__filename);
+  return process.cwd();
+}
+
 export function getVersion(): string {
   if (cachedVersion) return cachedVersion;
-  for (const specifier of ['../package.json', '../../package.json', './package.json']) {
+  const dir = moduleDir();
+  for (const candidate of [
+    path.resolve(dir, '../package.json'),
+    path.resolve(dir, '../../package.json'),
+    path.resolve(dir, 'package.json')
+  ]) {
     try {
-      const pkg = requireFromModule(specifier) as { version?: unknown };
+      const pkg = JSON.parse(fs.readFileSync(candidate, 'utf8')) as { version?: unknown };
       if (typeof pkg.version === 'string' && pkg.version) {
         cachedVersion = pkg.version;
         return cachedVersion;

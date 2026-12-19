@@ -1,4 +1,6 @@
 import { createRequire } from 'node:module';
+import vm from 'node:vm';
+import { build } from 'esbuild';
 import { describe, expect, it, vi } from 'vitest';
 import {
   addRule,
@@ -271,5 +273,35 @@ describe('后台启动就绪判定', () => {
         async () => undefined
       )
     ).toBe(true);
+  });
+});
+
+describe('getVersion 在 CJS bundle 中可加载', () => {
+  it('esbuild 转 CJS 后模块顶层不再因 import.meta 为空而抛错', async () => {
+    const result = await build({
+      entryPoints: [new URL('../src/core/har.ts', import.meta.url).pathname],
+      bundle: false,
+      format: 'cjs',
+      platform: 'node',
+      target: 'node18',
+      write: false,
+      logLevel: 'silent'
+    });
+    const code = result.outputFiles![0].text;
+    const module = { exports: {} as { getVersion?: () => string } };
+    expect(() =>
+      vm.runInNewContext(code, {
+        module,
+        exports: module.exports,
+        require: requireFromTest,
+        __filename: '/repo/dist/jproxy.cjs',
+        __dirname: '/repo/dist',
+        process,
+        console,
+        Buffer,
+        URL
+      })
+    ).not.toThrow();
+    expect(module.exports.getVersion!()).toBe(getVersion());
   });
 });
