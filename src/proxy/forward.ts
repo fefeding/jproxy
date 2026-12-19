@@ -529,6 +529,10 @@ export class ForwardProxy implements ProxyHandle {
   async close(): Promise<void> {
     for (const socket of this.sockets) socket.destroy();
     this.sockets.clear();
+    // HTTP/2 server.close() 会等待会话结束；主动断开会话对应的 socket 避免 Linux 上清理挂住。
+    for (const server of [this.h2cServer, this.mitmH2Server]) {
+      (server as (http2.Http2Server | undefined) & { closeAllConnections?: () => void })?.closeAllConnections?.();
+    }
     await Promise.all([
       new Promise<void>((resolve) => this.httpServer.close(() => resolve())),
       new Promise<void>((resolve) => this.mitmServer.close(() => resolve())),

@@ -328,6 +328,21 @@ function acquireHttp2Session(url: URL, options: UpstreamOptions, connectTimeout:
   });
 }
 
+/**
+ * 销毁所有池化的 HTTP/2 上游连接。进程退出、测试清理或需要立刻释放上游资源时调用。
+ * 使用 destroy() 而非 close()，避免等待仍在传输的 stream 阻塞关闭。
+ */
+export function closeHttp2SessionPool(): void {
+  for (const session of h2SessionPool.values()) {
+    try {
+      session.destroy();
+    } catch {
+      // 已经销毁的 session 无需处理
+    }
+  }
+  h2SessionPool.clear();
+}
+
 /** 只在失败时淘汰 session；成功请求保留连接供下次复用 */
 function releaseHttp2Session(lease: Http2Lease, broken: boolean): void {
   if (!broken) return;

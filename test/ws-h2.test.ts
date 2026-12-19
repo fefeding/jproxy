@@ -11,6 +11,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CertificateManager,
+  closeHttp2SessionPool,
   connectViaProxy,
   ensureCA,
   registerPlugin,
@@ -34,6 +35,8 @@ const WS_PLUGIN = 'ws-h2-test-plugin';
 
 afterEach(async () => {
   unregisterPlugin(WS_PLUGIN);
+  // 池化的 h2 上游连接必须显式销毁，否则 Linux 下 http2 server.close() 会一直等待会话关闭。
+  closeHttp2SessionPool();
   for (const cleanup of cleanups.reverse()) await cleanup();
   cleanups.length = 0;
 });
