@@ -34,7 +34,12 @@ export interface Socks5AdvancedOptions extends Socks5Options {
   onCapture?: (ctx: RequestContext) => void;
   /** 握手超时（毫秒）；默认 30s */
   handshakeTimeout?: number;
+  /** CONNECT 建立 TCP 连接的超时（毫秒）；默认 10s，0 表示不限制 */
+  connectTimeout?: number;
 }
+
+/** SOCKS5 CONNECT 的默认建连超时 */
+const DEFAULT_CONNECT_TIMEOUT = 10_000;
 
 function readExact(socket: Socket, size: number): Promise<Buffer> {
   let buffer = pending.get(socket) ?? Buffer.alloc(0);
@@ -296,6 +301,8 @@ export class Socks5Server implements ProxyHandle {
 
   /** CONNECT：先跑规则引擎再建立 TCP 隧道，并输出抓包上下文 */
   private async handleConnect(socket: Socket, host: string, port: number): Promise<void> {
+    let targetHost = host;
+    let targetPort = port;
     const authority = net.isIP(host) === 6 ? `[${host}]` : host;
     const ctx = createRequestContext({
       method: 'CONNECT',
@@ -315,29 +322,52 @@ export class Socks5Server implements ProxyHandle {
       if (ctx.shortCircuit) {
         throw new Error('SOCKS5 CONNECT does not support rule short circuit');
       }
-      const upstream = net.connect(port, host);
+      // 规则 target:// 改写的目标必须真正用于建连（此前只写进 ctx.upstreamUrl 后被忽略）
+      if (ctx.upstreamUrl) {
+        try {
+          const rewritten = new URL(ctx.upstreamUrl);
+          targetHost = rewritten.hostname.replace(/^\[|\]$/g, '');
+          targetPort = Number(rewritten.port) || (rewritten.protocol === 'https:' || rewritten.protocol === 'wss:' ? 443 : 80);
+        } catch {
+          throw new Error(`invalid SOCKS5 target: ${ctx.upstreamUrl}`);
+        }
+      }
+      const upstream = net.connect(targetPort, targetHost);
+      const connectTimeout = this.options.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT;
       await new Promise<void>((resolve, reject) => {
-        const onError = (err: Error) => {
+        let timer: NodeJS.Timeout | undefined;
+        const cleanup = () => {
+          if (timer) clearTimeout(timer);
+          upstream.off('error', onError);
           upstream.off('connect', onConnect);
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          upstream.destroy();
           reject(err);
         };
         const onConnect = () => {
-          upstream.off('error', onError);
+          cleanup();
           resolve();
         };
+        if (connectTimeout > 0 && Number.isFinite(connectTimeout)) {
+          timer = setTimeout(() => onError(new Error(`SOCKS5 connect timeout after ${connectTimeout}ms`)), connectTimeout);
+        }
         upstream.once('error', onError);
         upstream.once('connect', onConnect);
       });
+      if (ctx.targetIp === undefined) ctx.targetIp = upstream.remoteAddress;
+      if (ctx.targetPort === undefined) ctx.targetPort = upstream.remotePort;
       socket.write(encodeSocks5Endpoint('0.0.0.0', 0));
       upstream.on('error', () => socket.destroy());
       socket.on('close', () => upstream.destroy());
       upstream.on('close', () => socket.destroy());
       upstream.pipe(socket);
       socket.pipe(upstream);
-      this.options.onLog?.(`SOCKS5 ${host}:${port}`);
+      this.options.onLog?.(`SOCKS5 ${targetHost}:${targetPort}`);
     } catch (err) {
       ctx.error = (err as Error).message;
-      this.options.onLog?.(`SOCKS5 connect ${host}:${port} failed: ${ctx.error}`);
+      this.options.onLog?.(`SOCKS5 connect ${targetHost}:${targetPort} failed: ${ctx.error}`);
       if (!socket.destroyed) {
         socket.write(Buffer.concat([Buffer.from([0x05, 0x05, 0x00, 0x01]), Buffer.alloc(4), portBuffer(0)]));
         socket.end();

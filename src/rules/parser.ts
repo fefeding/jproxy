@@ -10,6 +10,12 @@ import { BUILTIN_OPERATORS, OPERATOR_SUFFIX } from '../core/constants';
 /** 裸地址目标在规则内部归一化为此操作符 */
 export const TARGET_OPERATOR = 'target';
 
+/**
+ * 可选的规则 id 标记，写在规则行上一行。删除规则时保留其他规则的标记即可保持 id 稳定，
+ * 未标记的规则仍沿用 `${source}-序号` 的兼容形式。
+ */
+export const RULE_ID_MARKER = /^\s*#\s*@jproxy-id:\s*(\S+)\s*$/;
+
 /** 把通配符字符串转成正则（* 匹配任意字符） */
 export function wildcardToRegExp(input: string, anchored = true): RegExp {
   const escaped = input.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
@@ -139,6 +145,7 @@ export function parseRules(raw: string, source = 'default', known?: ReadonlySet<
   let valueName: string | null = null;
   let valueLines: string[] = [];
   let counter = 0;
+  let pendingId: string | undefined;
 
   const flushValue = () => {
     if (valueName !== null) values[valueName] = valueLines.join('\n');
@@ -164,6 +171,11 @@ export function parseRules(raw: string, source = 'default', known?: ReadonlySet<
       valueLines = [];
       continue;
     }
+    const marker = RULE_ID_MARKER.exec(line);
+    if (marker) {
+      pendingId = marker[1];
+      continue;
+    }
     if (!line || line.startsWith('#')) continue;
     if (line.startsWith('@')) {
       group = line.slice(1).trim() || undefined;
@@ -185,8 +197,15 @@ export function parseRules(raw: string, source = 'default', known?: ReadonlySet<
     const operators = parseOperators(rest, known);
     const compiled = compilePattern(pattern);
 
+    const fallbackId = `${source}-${++counter}`;
+    const id = pendingId || fallbackId;
+    pendingId = undefined;
+    // 显式标记的数字部分也要计入序号，避免后续未标记规则拿到重复 id
+    const markedNumber = /-(\d+)$/.exec(id);
+    if (markedNumber) counter = Math.max(counter, Number(markedNumber[1]));
+
     rules.push({
-      id: `${source}-${++counter}`,
+      id,
       line: i + 1,
       raw: body,
       pattern,

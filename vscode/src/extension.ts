@@ -407,6 +407,8 @@ function statusPayload(): HostStatus {
     captures: shared ? (remoteNum('captures') ?? lastCaptureCount) : captures.size,
     // 复用实例尚未同步到状态时不报 false，避免覆盖 UI 刚恢复的暂停偏好。
     capturesPaused: remotePaused ?? (shared ? undefined : captures.isPaused),
+    // 复用 CLI 实例可走其管理 API；本地实例只能提示手动设置，控制台应隐藏该控件
+    systemProxySupported: shared,
     pid: sharedInfo?.pid || process.pid,
     owner: ownerLabel(),
     shared,

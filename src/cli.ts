@@ -40,7 +40,7 @@ import { CaptureStore, isManagementCapture } from './core/capture-store';
 import { getVersion } from './core/har';
 import { defaultCADir, ensureCA, CertificateManager } from './cert/ca';
 import type { CAPaths } from './cert/ca';
-import { parseRules, validateRules } from './rules';
+import { parseRules, RULE_ID_MARKER, validateRules } from './rules';
 import { ForwardProxy } from './proxy/forward';
 import { ReverseProxy } from './proxy/reverse';
 import { Socks5Server } from './proxy/socks5';
@@ -109,6 +109,15 @@ function denyManagement(req: IncomingMessage, res: ServerResponse): void {
   res.end(body);
 }
 
+/** 端口类参数必须是 0-65535 的整数；NaN / 越界不应静默变成随机端口或启动失败 */
+function parsePort(value: string | undefined, flag: string): number {
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`invalid --${flag} value ${JSON.stringify(value ?? '')}: expected an integer port 0-65535`);
+  }
+  return port;
+}
+
 export function parseFlags(args: string[]): CliFlags {
   const flags: CliFlags = {};
   for (let i = 0; i < args.length; i++) {
@@ -117,16 +126,16 @@ export function parseFlags(args: string[]): CliFlags {
     const [key, inlineValue] = arg.slice(2).split('=', 2);
     switch (key) {
       case 'port':
-        flags.port = Number(inlineValue ?? args[++i]);
+        flags.port = parsePort(inlineValue ?? args[++i], 'port');
         break;
       case 'manage-port':
-        flags.managePort = Number(inlineValue ?? args[++i]);
+        flags.managePort = parsePort(inlineValue ?? args[++i], 'manage-port');
         break;
       case 'socks-port':
-        flags.socksPort = Number(inlineValue ?? args[++i]);
+        flags.socksPort = parsePort(inlineValue ?? args[++i], 'socks-port');
         break;
       case 'h2-port':
-        flags.h2Port = Number(inlineValue ?? args[++i]);
+        flags.h2Port = parsePort(inlineValue ?? args[++i], 'h2-port');
         break;
       case 'host':
         flags.host = inlineValue ?? args[++i];
@@ -218,6 +227,31 @@ export async function waitForPidAlive(
 ): Promise<boolean> {
   if (!pid || pid <= 0) return false;
   return waitUntil(() => alive(pid), attempts, intervalMs, delay);
+}
+
+/**
+ * 后台启动后等待实例文件与 HTTP 状态接口就绪；进程存活并不代表代理端口已开始服务。
+ * readInfo / probe 可注入，便于纯单测覆盖半启动场景。
+ */
+export async function waitForDaemonReady(
+  pid: number,
+  readInfo: () => Promise<{ pid: number; port: number } | undefined> = readInstance,
+  probe: (port: number) => Promise<{ open: boolean; jproxy: boolean; pid?: number }> = probePort,
+  attempts = 30,
+  intervalMs = 150,
+  delay: (ms: number) => Promise<void> = sleep
+): Promise<boolean> {
+  return waitUntil(async () => {
+    try {
+      const info = await readInfo();
+      if (!info || info.pid !== pid || !info.port) return false;
+      const status = await probe(info.port);
+      return status.open && status.jproxy && (!status.pid || status.pid === pid);
+    } catch {
+      // 实例文件写入过程中可能短暂不可读，继续等待
+      return false;
+    }
+  }, attempts, intervalMs, delay);
 }
 
 export type SystemProxyCommand = [string, string[]];
@@ -393,9 +427,36 @@ export function setRuleEnabled(raw: string, selector: string, enabled: boolean):
   return { raw: lines.join('\n'), changed: targets.length };
 }
 
+/**
+ * 为尚无 id 标记的规则补上 `# @jproxy-id: ...`，使后续删除其他规则时 id 不再位移。
+ * 已有标记（包括指向其他规则的旧标记）会被替换为当前解析出的 id。
+ */
+export function ensureRuleIds(raw: string, source = 'default'): string {
+  const rules = parseRules(raw, source).rules;
+  const lines = raw.split(/\r?\n/);
+  const ruleLines = new Set(rules.map((rule) => rule.line - 1));
+  const existingMarkers = new Set<number>();
+  for (const line of ruleLines) {
+    if (RULE_ID_MARKER.test(lines[line - 1] || '')) existingMarkers.add(line - 1);
+  }
+  const output: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    // 紧邻规则的旧标记统一在规则行前重新写入，避免重复
+    if (existingMarkers.has(i)) continue;
+    if (ruleLines.has(i)) {
+      const rule = rules.find((candidate) => candidate.line - 1 === i)!;
+      output.push(`# @jproxy-id: ${rule.id}`);
+    }
+    output.push(lines[i]);
+  }
+  return output.join('\n');
+}
+
 export function deleteRules(raw: string, selector: string): RuleMutation {
-  const targets = new Set(ruleTargetLines(raw, selector));
-  const lines = raw.split(/\r?\n/).filter((_line, index) => !targets.has(index));
+  // 先固化 id：删除行会让后续规则的行号/序号前移，没有标记时 id 会集体改变
+  const stable = ensureRuleIds(raw);
+  const targets = new Set(ruleTargetLines(stable, selector));
+  const lines = stable.split(/\r?\n/).filter((_line, index) => !targets.has(index));
   return { raw: lines.join('\n'), changed: targets.size };
 }
 
@@ -426,11 +487,18 @@ async function start(flags: CliFlags): Promise<void> {
       stdio: 'ignore'
     });
     child.unref();
-    const alive = await waitForPidAlive(child.pid);
-    if (!alive) {
-      throw new Error(`${PRODUCT_NAME} failed to start in background: process ${child.pid || 'unknown'} exited immediately`);
+    const pid = child.pid;
+    const alive = await waitForPidAlive(pid);
+    if (!alive || !pid) {
+      throw new Error(`${PRODUCT_NAME} failed to start in background: process ${pid || 'unknown'} exited immediately`);
     }
-    console.log(`${PRODUCT_NAME} started in background, pid=${child.pid}`);
+    const ready = await waitForDaemonReady(pid);
+    if (!ready) {
+      throw new Error(
+        `${PRODUCT_NAME} process ${pid} started but its proxy port did not become ready; run "${PRODUCT_NAME} status" to inspect`
+      );
+    }
+    console.log(`${PRODUCT_NAME} started in background, pid=${pid}`);
     return;
   }
 
@@ -493,6 +561,8 @@ async function start(flags: CliFlags): Promise<void> {
   capturePort = sharedPort;
   proxy.setListeningPort(sharedPort);
   manageServer.setListeningPort(sharedPort);
+  // 共享 listener 模式不会走 ForwardProxy.listen()，需单独启动可选 h2c 监听
+  await proxy.listenH2c(flags.host || '0.0.0.0');
 
   const handles: ProxyHandle[] = [manageServer];
   if (config.reverse?.length) {
@@ -703,6 +773,12 @@ async function systemProxy(value: string | undefined, quiet = false): Promise<vo
     } catch (err) {
       if (platform === 'linux' && cmd === 'gsettings') {
         usedEnvFallback = true;
+        // mode 可能已被前一条命令改成 manual：尽力回滚，避免留下半开的系统设置
+        try {
+          await execFileAsync('gsettings', ['set', 'org.gnome.system.proxy', 'mode', 'none']);
+        } catch {
+          /* 回滚失败时至少在提示中说明系统设置可能不完整 */
+        }
         break;
       }
       throw new Error(`${cmd} failed: ${(err as Error).message}. 请手动设置系统代理为 ${requested}`);
@@ -712,7 +788,10 @@ async function systemProxy(value: string | undefined, quiet = false): Promise<vo
   if (usedEnvFallback) {
     const vars = buildProxyEnvFallback(host, port, process.env);
     Object.assign(process.env, vars);
-    console.warn(`${PRODUCT_NAME}: gsettings unavailable; proxy ${requested} applied to this process only via env vars.`);
+    console.warn(
+      `${PRODUCT_NAME}: gsettings unavailable; proxy ${requested} applied to this process only via env vars. ` +
+        '系统代理设置可能未完全更新，请手动检查。'
+    );
     console.warn(formatProxyEnvFallback(vars));
     return;
   }

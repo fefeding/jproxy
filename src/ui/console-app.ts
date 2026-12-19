@@ -117,6 +117,8 @@ export interface ConsoleEvent {
   type: 'captures' | 'status' | 'rules';
   total?: number;
   paused?: boolean;
+  /** /api/status 风格的字段名，兼容部分宿主推送 */
+  capturesPaused?: boolean;
   change?: string;
   rules?: number;
   disconnected?: boolean;
@@ -168,6 +170,23 @@ function captureCell(key: CaptureColumnKey, item: CaptureSummary): HTMLTableCell
 
 type SplitSide = 'left' | 'right';
 
+/** 隐私模式 / 受限 webview 下访问 localStorage 本身就会抛错，读写统一降级为默认值 */
+function storageGet(key: string): string | null {
+  try {
+    return globalThis.localStorage?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(key: string, value: string): void {
+  try {
+    globalThis.localStorage?.setItem(key, value);
+  } catch {
+    /* 忽略持久化失败 */
+  }
+}
+
 /** 为左右分栏加入可拖动的 6px 分隔线，宽度比例存 localStorage */
 function createSplitter(
   layout: HTMLElement,
@@ -182,12 +201,8 @@ function createSplitter(
   layout.insertBefore(divider, rightPane);
 
   let ratio = defaultRatio;
-  try {
-    const saved = Number(globalThis.localStorage?.getItem(storageKey));
-    if (Number.isFinite(saved) && saved > 0.1 && saved < 0.9) ratio = saved;
-  } catch {
-    /* 持久化不可用时用默认比例 */
-  }
+  const saved = Number(storageGet(storageKey));
+  if (Number.isFinite(saved) && saved > 0.1 && saved < 0.9) ratio = saved;
 
   function apply(): void {
     const rect = layout.getBoundingClientRect();
@@ -203,11 +218,7 @@ function createSplitter(
   }
 
   function persist(): void {
-    try {
-      globalThis.localStorage?.setItem(storageKey, String(ratio));
-    } catch {
-      /* 忽略持久化失败 */
-    }
+    storageSet(storageKey, String(ratio));
   }
 
   let dragging = false;
@@ -391,7 +402,7 @@ const CAPTURE_COLUMNS_STORAGE = 'jproxy.captureColumns';
 
 function loadCaptureColumns(): CaptureColumnKey[] {
   try {
-    const raw = globalThis.localStorage?.getItem(CAPTURE_COLUMNS_STORAGE);
+    const raw = storageGet(CAPTURE_COLUMNS_STORAGE);
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
       if (Array.isArray(parsed)) {
@@ -406,11 +417,7 @@ function loadCaptureColumns(): CaptureColumnKey[] {
 }
 
 function saveCaptureColumns(keys: CaptureColumnKey[]): void {
-  try {
-    globalThis.localStorage?.setItem(CAPTURE_COLUMNS_STORAGE, JSON.stringify(keys));
-  } catch {
-    /* 忽略持久化失败 */
-  }
+  storageSet(CAPTURE_COLUMNS_STORAGE, JSON.stringify(keys));
 }
 
 function targetUrlOf(item: CaptureSummary): string {
@@ -723,6 +730,9 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       const port = Number(status.port || 0);
       proxyPill.classList.toggle('on', port > 0);
       proxyPill.lastElementChild!.textContent = port > 0 ? t('topbar.proxyOn', { port }) : t('topbar.proxyOff');
+      if (transport.setSystemProxy && status.systemProxySupported === false) {
+        systemProxyBar.style.display = 'none';
+      }
       if (systemProxyBar.style.display !== 'none' && !systemProxyTouched && port > 0) {
         systemProxyInput.value = `127.0.0.1:${port}`;
       }
@@ -1026,7 +1036,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   // 结构化过滤条：每个字段都可用右侧 ¬ 按钮取反；空格分隔后交给统一的 q 解析器。
   const filterBar = el('div', 'capture-filters');
   const FILTER_BAR_STORAGE = 'jproxy.captureFiltersOpen';
-  filterBar.style.display = globalThis.localStorage?.getItem(FILTER_BAR_STORAGE) === '1' ? 'flex' : 'none';
+  filterBar.style.display = storageGet(FILTER_BAR_STORAGE) === '1' ? 'flex' : 'none';
   const filterInputs: Record<string, HTMLInputElement> = {};
   const filterNegated = new Set<string>();
   function updateFilterBadge(): void {
@@ -1084,7 +1094,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   filterToggleBtn.addEventListener('click', () => {
     const open = filterBar.style.display !== 'flex';
     filterBar.style.display = open ? 'flex' : 'none';
-    globalThis.localStorage?.setItem(FILTER_BAR_STORAGE, open ? '1' : '0');
+    storageSet(FILTER_BAR_STORAGE, open ? '1' : '0');
     updateFilterBadge();
   });
   updateFilterBadge();
@@ -1266,8 +1276,22 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     downloadText(stamp('json'), buildJsonExport(exportSource()), 'application/json;charset=utf-8'));
   exportCsvBtn.addEventListener('click', () =>
     downloadText(stamp('csv'), buildCsvExport(exportSource()), 'text/csv;charset=utf-8'));
-  exportCurlBtn.addEventListener('click', () =>
-    downloadText(stamp('txt'), buildCurlExport(exportSource()), 'text/plain;charset=utf-8'));
+  exportCurlBtn.addEventListener('click', () => {
+    // 列表摘要不含请求头/请求体，按需分批拉取详情，保证导出的命令可重放
+    void (async () => {
+      const items = exportSource();
+      try {
+        const details: CaptureDetail[] = [];
+        for (let offset = 0; offset < items.length; offset += 20) {
+          const batch = items.slice(offset, offset + 20);
+          details.push(...await Promise.all(batch.map((item) => transport.getCapture(item.id))));
+        }
+        downloadText(stamp('txt'), buildCurlExport(details), 'text/plain;charset=utf-8');
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    })();
+  });
 
   async function downloadHar(ids?: string[]): Promise<void> {
     try {
@@ -1434,7 +1458,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   tableWrap.addEventListener('mousedown', onCaptureMouseDown);
 
   async function refreshCaptures(): Promise<void> {
-    if (paused) return;
+    // 暂停只停止自动刷新（见下方轮询 / SSE 门控）；已有记录、筛选与导出仍须可用
     // 行选中/拖拽/右键菜单期间不重建表格，避免选中状态被刷新冲掉
     if (draggingRows || menuOpen || selectedRows.size) {
       refreshPending = true;
@@ -1549,14 +1573,25 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     ) {
       columnsMenu.style.display = 'none';
     }
+    if (
+      exportMenu.style.display === 'block' &&
+      !exportMenu.contains(event.target as Node) &&
+      !exportToggleBtn.contains(event.target as Node)
+    ) {
+      exportMenu.style.display = 'none';
+    }
   };
   const onDocKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Escape' && selectedRows.size) {
-      clearCaptureSelection();
-      maybeRunPendingRefresh();
+    if (event.key === 'Escape') {
+      if (menuOpen) closeContextMenu();
+      columnsMenu.style.display = 'none';
+      exportMenu.style.display = 'none';
+      if (selectedRows.size) {
+        clearCaptureSelection();
+        maybeRunPendingRefresh();
+      }
       return;
     }
-    if (menuOpen && event.key === 'Escape') closeContextMenu();
     if (event.key.toLowerCase() !== 'x' || !event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
     if (view !== 'captures') return;
     const target = event.target as HTMLElement | null;
@@ -1919,13 +1954,14 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       void loadRules();
       return;
     }
-    if (event.type === 'status' && typeof event.paused === 'boolean' && event.paused !== paused) {
-      paused = event.paused;
+    const nextPaused = typeof event.paused === 'boolean' ? event.paused : event.capturesPaused;
+    if (typeof nextPaused === 'boolean' && nextPaused !== paused) {
+      paused = nextPaused;
       writePausePreference(paused);
       syncPause();
     }
     void refreshStatus();
-    if (view === 'captures') void refreshCaptures();
+    if (view === 'captures' && !paused) void refreshCaptures();
   });
 
   // ───── 初始化 ─────
@@ -1957,7 +1993,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       if (liveEvents && Date.now() - lastEventAt < 10000) return;
       liveEvents = false;
       void refreshStatus();
-      if (view === 'captures') void refreshCaptures();
+      if (view === 'captures' && !paused) void refreshCaptures();
     }, 3000);
   })();
 

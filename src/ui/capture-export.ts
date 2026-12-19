@@ -67,7 +67,9 @@ export function shellQuote(value: string): string {
 }
 
 /** 每条抓包生成一条可重放的 cURL 命令；有详情时带上请求头与请求体。 */
-export function buildCurlExport(items: readonly ExportCapture[]): string {
+export function buildCurlExport(
+  items: readonly Pick<ExportCapture, 'method' | 'url' | 'reqHeaders' | 'reqBody'>[]
+): string {
   const lines = items.map((item) => {
     const parts = [`curl -X ${item.method} ${shellQuote(item.url)}`];
     for (const [name, value] of Object.entries(item.reqHeaders || {})) {

@@ -31,7 +31,7 @@
     "test:run": "vitest run --no-cache",
     "test:coverage": "vitest run --coverage",
     "dev": "node bin/dev.js",
-    "changelog": "node -e 'const {execFileSync}=require(\"node:child_process\");const git=(args)=>execFileSync(\"git\",args,{encoding:\"utf8\"}).trim();const tags=git([\"tag\",\"--sort=-v:refname\"]).split(\"\\n\").filter(Boolean);const latest=tags[0];const previous=tags[1];const to=latest||\"HEAD\";const range=previous?previous+\"..\"+to:to;const log=git([\"log\",\"--no-merges\",\"--pretty=format:- %s (%h)\",range]);console.log(latest?\"## \"+latest:\"## Unreleased (no tags)\");console.log(log||\"- No commits\");'",
+    "changelog": "node -e 'const {execFileSync}=require(\"node:child_process\");const git=(args)=>execFileSync(\"git\",args,{encoding:\"utf8\"}).trim();const tags=git([\"tag\",\"--list\",\"vsix-v*\",\"npm-v*\",\"--sort=-v:refname\"]).split(\"\\n\").filter(Boolean);const latest=tags[0];const previous=tags[1];const to=latest||\"HEAD\";const range=previous?previous+\"..\"+to:to;const log=git([\"log\",\"--no-merges\",\"--pretty=format:- %s (%h)\",range]);console.log(latest?\"## \"+latest.replace(/^(vsix|npm)-/,\"\"):\"## Unreleased (no tags)\");console.log(log||\"- No commits\");'",
     "start": "node bin/jproxy.js start",
     "prepublishOnly": "npm run build"
   },

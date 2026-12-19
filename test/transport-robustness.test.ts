@@ -209,6 +209,47 @@ describe('传输层超时与中断处理', () => {
     expect(ctx.error).toMatch(/timeout/);
   });
 
+  it('响应体分块传输时按空闲时间而非总时长计时', async () => {
+    const slow = http.createServer((_req, res) => {
+      res.writeHead(200);
+      let sent = 0;
+      const timer = setInterval(() => {
+        res.write('x');
+        if (++sent === 5) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 40);
+      res.on('close', () => clearInterval(timer));
+    });
+    const port = await listen(slow);
+    cleanups.push(() => closeServer(slow));
+    const ctx = createRequestContext({ method: 'GET', url: `http://127.0.0.1:${port}/`, reqHeaders: {} });
+    // 总耗时约 200ms > 150ms，但每块间隔 40ms < 150ms，不应被判为超时
+    const response = await requestUpstream(ctx, undefined, { responseTimeout: 150 });
+    expect(response.body.toString()).toBe('xxxxx');
+  });
+
+  it('HTTP/2 响应流分块传输时按空闲时间重新计时', async () => {
+    const slow = http2.createServer((_req, res) => {
+      res.writeHead(200);
+      let sent = 0;
+      const timer = setInterval(() => {
+        res.write('y');
+        if (++sent === 5) {
+          clearInterval(timer);
+          res.end();
+        }
+      }, 40);
+      res.on('close', () => clearInterval(timer));
+    });
+    const port = await listen(slow as unknown as http.Server);
+    cleanups.push(() => closeServer(slow as unknown as http.Server));
+    const ctx = createRequestContext({ method: 'GET', url: `h2c://127.0.0.1:${port}/`, reqHeaders: {} });
+    const response = await requestUpstream(ctx, undefined, { responseTimeout: 150 });
+    expect(response.body.toString()).toBe('yyyyy');
+  });
+
   it('上游响应体中途 aborted 时 Promise 也会 settle', async () => {
     const aborting = http.createServer((_req, res) => {
       res.writeHead(200, { 'content-length': '100' });

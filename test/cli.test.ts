@@ -18,6 +18,7 @@ import {
   pickMacNetworkService,
   runCLI,
   setRuleEnabled,
+  waitForDaemonReady,
   waitForPidAlive,
   waitUntil
 } from '../src/cli';
@@ -127,6 +128,19 @@ describe('rule mutation helpers', () => {
     expect(deleted.raw).toContain('```mock');
   });
 
+  it('删除前面的规则后，后续规则 id 保持固定', () => {
+    const three = 'a.com statusCode://200\nb.com statusCode://201\nc.com statusCode://202\n';
+    expect(formatRuleList(three)).toContain('default-3\t[on]\tc.com');
+    const afterDelete = deleteRules(three, 'default-1');
+    expect(formatRuleList(afterDelete.raw)).toContain('default-3\t[on]\tc.com');
+    expect(formatRuleList(afterDelete.raw)).not.toContain('default-2\t[on]\tc.com');
+    // 稳定 id 仍可直接用于 enable/disable
+    expect(setRuleEnabled(afterDelete.raw, 'default-3', false).changed).toBe(1);
+    // 再次删除不会改变剩余规则 id
+    const twice = deleteRules(afterDelete.raw, 'default-2');
+    expect(formatRuleList(twice.raw)).toContain('default-3\t[on]\tc.com');
+  });
+
   it('rejects empty additions and unknown selectors', () => {
     expect(() => addRule(raw, '  ')).toThrow(/must not be empty/);
     expect(setRuleEnabled(raw, 'missing.example', true).changed).toBe(0);
@@ -166,6 +180,13 @@ describe('h2c listener flag', () => {
     const config = { port: 9981, mitm: true };
     expect(buildForwardProxyOptions(config, parseFlags(['--h2-port', '9090']), '', {}).h2Port).toBe(9090);
     expect(buildForwardProxyOptions(config, parseFlags([]), '', {}).h2Port).toBeUndefined();
+  });
+
+  it('拒绝 NaN / 越界的端口参数', () => {
+    expect(() => parseFlags(['--h2-port=abc'])).toThrow(/invalid --h2-port/);
+    expect(() => parseFlags(['--port', '70000'])).toThrow(/invalid --port/);
+    expect(() => parseFlags(['--socks-port'])).toThrow(/invalid --socks-port/);
+    expect(parseFlags(['--port=0', '--h2-port=0'])).toMatchObject({ port: 0, h2Port: 0 });
   });
 
   it('documents --h2-port in help', async () => {
@@ -210,5 +231,45 @@ describe('side-effect-free CLI dispatch', () => {
     await expect(runCLI(['rule', 'nope'])).rejects.toThrow(/unknown rule subcommand/);
     await expect(runCLI(['rule', 'add'])).rejects.toThrow(/rule add requires text/);
     await expect(runCLI(['bogus'])).rejects.toThrow(/unknown command/);
+  });
+});
+
+describe('后台启动就绪判定', () => {
+  it('进程存活但实例/端口未就绪时不报告成功', async () => {
+    const noDelay = async () => undefined;
+    expect(await waitForDaemonReady(4321, async () => undefined, async () => ({ open: false, jproxy: false }), 2, 0, noDelay)).toBe(false);
+    expect(
+      await waitForDaemonReady(
+        4321,
+        async () => ({ pid: 9999, port: 9981 }),
+        async () => ({ open: true, jproxy: true, pid: 9999 }),
+        2,
+        0,
+        noDelay
+      )
+    ).toBe(false);
+    expect(
+      await waitForDaemonReady(
+        4321,
+        async () => ({ pid: 4321, port: 9981 }),
+        async () => ({ open: true, jproxy: false }),
+        2,
+        0,
+        noDelay
+      )
+    ).toBe(false);
+  });
+
+  it('实例文件与 jproxy 状态接口均就绪后返回成功', async () => {
+    expect(
+      await waitForDaemonReady(
+        4321,
+        async () => ({ pid: 4321, port: 9981 }),
+        async () => ({ open: true, jproxy: true, pid: 4321 }),
+        2,
+        0,
+        async () => undefined
+      )
+    ).toBe(true);
   });
 });

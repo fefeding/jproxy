@@ -66,8 +66,12 @@ export interface WsFrameTapOptions {
   onLog?: (message: string) => void;
 }
 
-/** 超大长度帧无法用 Buffer 表示时退化为 raw 透传，避免无限等待 */
-const MAX_FRAME_BYTES = 0x7fffffff;
+/** 单方向未成帧字节 / 声明帧长上限；超限退化为 raw 透传，避免恶意大帧耗尽内存 */
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
+/** 升级响应头上限；超过即放弃帧解析并原样放行 */
+const MAX_HANDSHAKE_BYTES = 64 * 1024;
+/** 单个抓包上下文最多保留的帧记录数 */
+const MAX_FRAME_RECORDS = 2000;
 
 function encodeFrame(
   fin: boolean,
@@ -120,6 +124,7 @@ export class WebSocketFrameTap {
   };
   private readonly disabled: Record<WsDirection, boolean> = { in: false, out: false };
   private handshakeDone = false;
+  private frameRecordsCapped = false;
 
   constructor(ctx: RequestContext, options: WsFrameTapOptions = {}) {
     this.ctx = ctx;
@@ -136,6 +141,14 @@ export class WebSocketFrameTap {
       this.handshakeBuffer = this.handshakeBuffer.length
         ? Buffer.concat([this.handshakeBuffer, chunk])
         : chunk;
+      if (this.handshakeBuffer.length > MAX_HANDSHAKE_BYTES) {
+        const passthrough = this.handshakeBuffer;
+        this.handshakeBuffer = Buffer.alloc(0);
+        this.handshakeDone = true;
+        this.disabled.out = true;
+        this.onLog?.('[ws] upgrade response header too large; passing bytes through');
+        return passthrough;
+      }
       const end = this.handshakeBuffer.indexOf('\r\n\r\n');
       if (end === -1) return Buffer.alloc(0);
       const header = this.handshakeBuffer.subarray(0, end + 4);
@@ -155,6 +168,15 @@ export class WebSocketFrameTap {
 
   private consumeFrames(direction: WsDirection, chunk: Buffer): Buffer {
     if (this.disabled[direction]) return chunk;
+    if (this.pending[direction].length + chunk.length > MAX_PENDING_BYTES) {
+      const passthrough = this.pending[direction].length
+        ? Buffer.concat([this.pending[direction], chunk])
+        : chunk;
+      this.pending[direction] = Buffer.alloc(0);
+      this.disabled[direction] = true;
+      this.onLog?.(`[ws] ${direction} buffer exceeds ${MAX_PENDING_BYTES} bytes; passing bytes through`);
+      return passthrough;
+    }
     const pending = this.pending[direction].length
       ? Buffer.concat([this.pending[direction], chunk])
       : chunk;
@@ -173,8 +195,9 @@ export class WebSocketFrameTap {
       } else if (length === 127) {
         if (pending.length - cursor < 10) break;
         const wide = pending.readBigUInt64BE(cursor + 2);
-        if (wide > BigInt(MAX_FRAME_BYTES)) {
+        if (wide > BigInt(MAX_PENDING_BYTES)) {
           this.disabled[direction] = true;
+          this.onLog?.(`[ws] ${direction} frame too large; passing bytes through`);
           output.push(pending.subarray(cursor));
           cursor = pending.length;
           break;
@@ -239,7 +262,12 @@ export class WebSocketFrameTap {
     const record: WsFrameRecord = { direction, opcode, length: payload.length };
     // 抓包保留原始文本，log 里的 rewritten 标记说明已改写后再发给对端
     if (originalText !== undefined) record.text = originalText;
-    wsFramesFor(this.ctx).push(record);
+    const records = wsFramesFor(this.ctx);
+    if (records.length < MAX_FRAME_RECORDS) records.push(record);
+    else if (!this.frameRecordsCapped) {
+      this.frameRecordsCapped = true;
+      this.onLog?.(`[ws] frame records capped at ${MAX_FRAME_RECORDS}`);
+    }
     this.onLog?.(
       `[ws] ${direction} opcode=${opcode} length=${payload.length}${text === undefined ? '' : ` text=${JSON.stringify(text.slice(0, 80))}`}${rewritten ? ' rewritten' : ''}`
     );
@@ -284,10 +312,12 @@ export function validateWebSocketUpgrade(headerText: string, requestKey?: string
 export function readWebSocketUpgrade(
   socket: Duplex,
   requestKey?: string,
-  timeoutMs = 30_000
+  timeoutMs = 30_000,
+  maxHeaderBytes = MAX_HANDSHAKE_BYTES
 ): Promise<{ header: Buffer; rest: Buffer }> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
+    let size = 0;
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
     const cleanup = () => {
@@ -304,6 +334,12 @@ export function readWebSocketUpgrade(
     };
     const onData = (chunk: Buffer) => {
       if (settled) return;
+      size += chunk.length;
+      if (size > maxHeaderBytes) {
+        socket.destroy();
+        fail(new Error(`upstream WebSocket 101 response exceeds ${maxHeaderBytes} bytes`));
+        return;
+      }
       chunks.push(Buffer.from(chunk));
       const all = Buffer.concat(chunks);
       const end = all.indexOf('\r\n\r\n');
@@ -324,7 +360,10 @@ export function readWebSocketUpgrade(
     const onError = (err: Error) => fail(err);
     const onClose = () => fail(new Error('upstream closed connection before WebSocket 101 response'));
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-      timer = setTimeout(() => fail(new Error(`upstream WebSocket 101 timeout after ${timeoutMs}ms`)), timeoutMs);
+      timer = setTimeout(() => {
+        socket.destroy();
+        fail(new Error(`upstream WebSocket 101 timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
     }
     socket.on('data', onData);
     socket.on('error', onError);

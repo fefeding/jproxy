@@ -13,7 +13,7 @@ import type { ProxyHandle, RequestContext, ReverseProxyOptions, ReverseRoute } f
 import { RuleEngine } from '../rules/engine';
 import { applyPlugins } from '../plugin/index';
 import { createRequestContext, finishContext } from './context';
-import { connectUpstream, requestUpstream, writeClientResponse } from './upstream';
+import { acquireHttp2Pool, connectUpstream, requestUpstream, writeClientResponse } from './upstream';
 import { WebSocketFrameTap, readWebSocketUpgrade } from './ws-frame';
 
 /** 双向转发并传播 error / close；可选 WebSocket 帧 tap 在两个方向上做抓包与改写 */
@@ -56,10 +56,12 @@ export class ReverseProxy implements ProxyHandle {
   private readonly options: ReverseProxyOptions;
   private readonly server: http.Server | https.Server;
   private readonly sockets = new Set<Duplex>();
+  private readonly releaseHttp2Pool: () => void;
   private port = 0;
 
   constructor(options: ReverseProxyOptions) {
     this.options = options;
+    this.releaseHttp2Pool = acquireHttp2Pool();
     this.engine = new RuleEngine({ raw: options.rules, values: options.values, onLog: options.onLog });
     applyPlugins(this.engine);
 
@@ -211,9 +213,13 @@ export class ReverseProxy implements ProxyHandle {
   }
 
   async close(): Promise<void> {
-    for (const socket of this.sockets) socket.destroy();
-    this.sockets.clear();
-    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    try {
+      for (const socket of this.sockets) socket.destroy();
+      this.sockets.clear();
+      await new Promise<void>((resolve) => this.server.close(() => resolve()));
+    } finally {
+      this.releaseHttp2Pool();
+    }
   }
 }
 

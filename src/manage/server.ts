@@ -14,14 +14,8 @@ import { captureToSummary } from '../core/capture-store';
 import { getPlugins } from '../plugin/index';
 import { PRODUCT_NAME } from '../core/constants';
 import { getOperatorReference, testPattern, validateRules } from '../rules';
-import { toHar } from '../core/har';
+import { toHar, getVersion } from '../core/har';
 import { consoleHtml } from './console';
-
-/**
- * 与根目录 package.json 的 version 保持一致；管理端在运行时不读取 package.json，
- * 避免 core 打包依赖外部 JSON / 产生循环依赖。升级版本时请同步此常量。
- */
-const VERSION = '0.1.1';
 
 export interface ManageServerOptions {
   port: number;
@@ -36,15 +30,26 @@ export interface ManageServerOptions {
   };
 }
 
+/**
+ * 管理端只允许同源访问，不主动开放 CORS：控制台由本服务同源提供，
+ * 通配 CORS 会让任意网页读取抓包数据并预检通过跨域改写规则。
+ */
+function isSameOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    return new URL(String(origin)).host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
   const body = Buffer.from(JSON.stringify(data), 'utf8');
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': String(body.length),
-    'cache-control': 'no-store',
-    'access-control-allow-origin': '*',
-    'access-control-allow-headers': 'content-type',
-    'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS'
+    'cache-control': 'no-store'
   });
   res.end(body);
 }
@@ -200,6 +205,10 @@ export class ManageServer implements ProxyHandle {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const { pathname, searchParams } = url;
     try {
+      // 无 Origin 的 curl / Node 客户端沿用既有行为；带跨站 Origin 的写请求一律拒绝（CSRF 防护）
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method || '') && !isSameOrigin(req)) {
+        return sendJson(res, 403, { message: 'cross-origin management requests are not allowed' });
+      }
       if (req.method === 'OPTIONS') return sendJson(res, 204, {});
       if (pathname === '/favicon.ico' && req.method === 'GET') {
         res.writeHead(204, { 'cache-control': 'public, max-age=86400' });
@@ -220,7 +229,7 @@ export class ManageServer implements ProxyHandle {
       if (pathname === '/api/status' && req.method === 'GET') {
         return sendJson(res, 200, {
           product: PRODUCT_NAME,
-          version: VERSION,
+          version: getVersion(),
           captures: this.options.captures.size,
           capturesPaused: this.options.captures.isPaused,
           rules: this.options.engine.getRuleSet().rules.length,
@@ -335,7 +344,7 @@ export class ManageServer implements ProxyHandle {
           }
           if (typeof body.paused !== 'boolean') return sendJson(res, 400, { message: 'paused must be a boolean' });
           this.options.captures.setPaused(body.paused);
-          this.broadcast('status', { type: 'status', capturesPaused: body.paused });
+          this.broadcast('status', { type: 'status', paused: body.paused, capturesPaused: body.paused });
           return sendJson(res, 200, { ok: true, paused: body.paused });
         }
       }

@@ -11,24 +11,29 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   CertificateManager,
+  ForwardProxy,
   closeHttp2SessionPool,
   connectViaProxy,
   ensureCA,
+  http2SessionPoolSize,
   registerPlugin,
   requestUpstream,
   startForwardProxy,
   startReverseProxy,
   unregisterPlugin
 } from '../src/index';
-import type { RequestContext } from '../src/index';
+import type { ForwardProxyOptions, RequestContext } from '../src/index';
 import { createRequestContext } from '../src/proxy/context';
 import {
   WebSocketFrameTap,
+  readWebSocketUpgrade,
   validateWebSocketUpgrade,
   wsAccept,
+  wsFramesFor,
   type WsFrameRecord,
   type WsRewriteHook
 } from '../src/proxy/ws-frame';
+import type { ForwardTimeoutOptions } from '../src/proxy/forward';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 const WS_PLUGIN = 'ws-h2-test-plugin';
@@ -243,6 +248,38 @@ describe('WebSocket 帧 codec', () => {
     expect(() => validateWebSocketUpgrade(good.replace('101', '200'), key)).toThrow(/101/);
     expect(() => validateWebSocketUpgrade(good.replace(/Upgrade: websocket/i, 'Upgrade: h2c'), key)).toThrow(/Upgrade/);
     expect(() => validateWebSocketUpgrade(good, 'wrong-key')).toThrow(/Accept/);
+  });
+
+  it('声明超大帧或超长升级头时退化为原始透传，不保留缓冲', () => {
+    const ctx = createRequestContext({ method: 'GET', url: 'ws://example.com/', reqHeaders: {} });
+    const logs: string[] = [];
+    const tap = new WebSocketFrameTap(ctx, { onLog: (message) => logs.push(message) });
+    const header = Buffer.alloc(10);
+    header[0] = 0x82;
+    header[1] = 0x7f;
+    header.writeBigUInt64BE(BigInt(16 * 1024 * 1024), 2);
+    const raw = Buffer.concat([header, Buffer.from('raw-bytes')]);
+    expect(tap.consume('in', raw).equals(raw)).toBe(true);
+    expect(tap.consume('in', Buffer.from('more')).toString()).toBe('more');
+    expect(wsFramesFor(ctx)).toHaveLength(0);
+    expect(logs.some((line) => /too large/.test(line))).toBe(true);
+
+    const handshakeCtx = createRequestContext({ method: 'GET', url: 'ws://example.com/', reqHeaders: {} });
+    const withHandshake = new WebSocketFrameTap(handshakeCtx, { skipHttpResponse: true });
+    const bigHeader = Buffer.concat([Buffer.from('HTTP/1.1 101 Switching Protocols\r\n'), Buffer.alloc(70 * 1024, 0x61)]);
+    expect(withHandshake.consume('out', bigHeader).equals(bigHeader)).toBe(true);
+    expect(withHandshake.consume('out', Buffer.from('tail')).toString()).toBe('tail');
+  });
+
+  it('读取 101 响应时限制头部大小并销毁 socket', async () => {
+    const server = net.createServer((socket) => socket.write('x'.repeat(2048)));
+    const port = await listen(server);
+    cleanups.push(() => closeServer(server));
+    const socket = net.connect(port, '127.0.0.1');
+    cleanups.push(() => socket.destroy());
+    await new Promise<void>((resolve) => socket.once('connect', resolve));
+    await expect(readWebSocketUpgrade(socket, undefined, 1000, 128)).rejects.toThrow(/exceeds 128 bytes/);
+    expect(socket.destroyed).toBe(true);
   });
 });
 
@@ -475,5 +512,150 @@ describe('http2 上游', () => {
       expect(response.body.toString()).toBe(`ok:${p}`);
     }
     expect(sessions).toBe(1);
+  });
+});
+
+describe('共享监听与隧道生命周期回归', () => {
+  it('非法 h2Port 不会创建 h2c 监听器', async () => {
+    const proxy = new ForwardProxy({ port: 0, mitm: false, h2Port: NaN });
+    cleanups.push(() => proxy.close());
+    expect(proxy.h2ListeningPort).toBe(0);
+    expect(await proxy.listenH2c()).toBe(0);
+  });
+
+  it('共享 listener 模式下 listenH2c 才启动 --h2-port 对应监听', async () => {
+    const upstream = http.createServer((req, res) => res.end(`upstream:${req.url}`));
+    const upstreamPort = await listen(upstream);
+    cleanups.push(() => closeServer(upstream));
+
+    const proxy = new ForwardProxy({ port: 0, mitm: false, h2Port: 0, rules: '' });
+    await proxy.init();
+    cleanups.push(() => proxy.close());
+    const shared = http.createServer();
+    const sockets = proxy.attach(shared, (_req, res) => res.end(), () => false);
+    await new Promise<void>((resolve) => shared.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => {
+      for (const socket of sockets) socket.destroy();
+      shared.close(() => resolve());
+    }));
+    expect(proxy.h2ListeningPort).toBe(0);
+
+    const h2Port = await proxy.listenH2c();
+    expect(h2Port).toBeGreaterThan(0);
+    expect(proxy.h2ListeningPort).toBe(h2Port);
+    const client = http2.connect(`http://127.0.0.1:${h2Port}`);
+    cleanups.push(() => client.destroy());
+    const body = await new Promise<string>((resolve, reject) => {
+      const req = client.request({
+        ':method': 'GET',
+        ':scheme': 'http',
+        ':authority': `127.0.0.1:${upstreamPort}`,
+        ':path': '/attach'
+      });
+      let text = '';
+      req.on('data', (chunk: Buffer) => (text += chunk.toString()));
+      req.on('end', () => resolve(text));
+      req.on('error', reject);
+      req.end();
+    });
+    expect(body).toBe('upstream:/attach');
+  });
+
+  it('MITM 握手超时不会误杀握手完成后的空闲隧道', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'jproxy-ws-idle-'));
+    cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+    const caPaths = await ensureCA(dir);
+    const site = new CertificateManager(caPaths).sign('localhost');
+    const target = https.createServer({ key: site.key, cert: site.cert }, (_req, res) => res.end('idle-ok'));
+    const targetPort = await listen(target as unknown as http.Server);
+    cleanups.push(() => closeServer(target as unknown as http.Server));
+
+    const proxy = await startForwardProxy({
+      port: 0,
+      mitm: true,
+      caDir: dir,
+      responseTimeout: 250
+    } as ForwardProxyOptions & ForwardTimeoutOptions);
+    cleanups.push(() => proxy.close());
+    const raw = await connectViaProxy(`127.0.0.1:${proxy.listeningPort}`, 'localhost', targetPort);
+    cleanups.push(() => raw.destroy());
+    const secure = tls.connect({
+      socket: raw,
+      ca: await fs.readFile(caPaths.cert),
+      servername: 'localhost',
+      rejectUnauthorized: true
+    });
+    cleanups.push(() => secure.destroy());
+    await new Promise<void>((resolve, reject) => {
+      secure.once('secureConnect', resolve);
+      secure.once('error', reject);
+    });
+    // 空闲超过握手超时，连接必须仍然可用
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(secure.destroyed).toBe(false);
+    const body = await new Promise<string>((resolve, reject) => {
+      let text = '';
+      const timer = setTimeout(() => reject(new Error('idle tunnel response timeout')), 2000);
+      secure.on('data', (chunk: Buffer) => {
+        text += chunk.toString();
+        if (text.includes('idle-ok')) {
+          clearTimeout(timer);
+          resolve(text);
+        }
+      });
+      secure.on('error', reject);
+      secure.write(`GET /idle HTTP/1.1\r\nHost: localhost:${targetPort}\r\nConnection: close\r\n\r\n`);
+    });
+    expect(body).toContain('idle-ok');
+  });
+
+  it('正向代理校验上游 101 响应，非 101 时返回 502', async () => {
+    const bad = http.createServer();
+    bad.on('upgrade', (_req, socket) => {
+      socket.write('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+      socket.destroy();
+    });
+    const badPort = await listen(bad);
+    cleanups.push(() => closeServer(bad));
+
+    const proxy = await startForwardProxy({ port: 0, mitm: false });
+    cleanups.push(() => proxy.close());
+    const socket = net.connect(proxy.listeningPort, '127.0.0.1');
+    cleanups.push(() => socket.destroy());
+    await new Promise<void>((resolve) => socket.once('connect', resolve));
+    socket.write(
+      `GET http://127.0.0.1:${badPort}/ws HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${badPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n'
+    );
+    expect(await readStatusLine(socket)).toMatch(/HTTP\/1\.1 502/);
+  });
+
+  it('代理 close() 释放池化的 h2 上游会话', async () => {
+    const upstream = http2.createServer((_req, res) => res.end('ok'));
+    const port = await listen(upstream);
+    cleanups.push(() => closeServer(upstream));
+    const proxy = await startForwardProxy({
+      port: 0,
+      mitm: false,
+      rules: `127.0.0.1 target://h2c://127.0.0.1:${port}`
+    });
+    cleanups.push(() => proxy.close());
+    const body = await new Promise<string>((resolve, reject) => {
+      const req = http.request(
+        { host: '127.0.0.1', port: proxy.listeningPort, path: `http://127.0.0.1:${port}/pool` },
+        (res) => {
+          let text = '';
+          res.on('data', (chunk: Buffer) => (text += chunk.toString()));
+          res.on('end', () => resolve(text));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    expect(body).toBe('ok');
+    expect(http2SessionPoolSize()).toBe(1);
+    await proxy.close();
+    expect(http2SessionPoolSize()).toBe(0);
   });
 });

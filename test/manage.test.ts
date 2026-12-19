@@ -5,6 +5,7 @@ import os from 'node:os';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CaptureStore, ForwardProxy, ManageServer, RuleEngine, toHar, validateRules, testPattern, extractValueRefs, isManagementCapture } from '../src/index';
 import { isLoopbackAddress, isManageRequest } from '../src/cli';
+import { getVersion } from '../src/core/har';
 import type { RequestContext } from '../src/types';
 
 /** 以正向代理方式发请求：连到 proxyPort，请求行使用绝对 URL。 */
@@ -449,7 +450,7 @@ describe('共享监听端到端', () => {
     expect(page.status).toBe(200);
     expect(await page.text()).toContain('jProxy');
     const status = await (await fetch(`http://127.0.0.1:${sharedPort}/api/status`)).json();
-    expect(status).toMatchObject({ port: sharedPort, managePort: sharedPort });
+    expect(status).toMatchObject({ port: sharedPort, managePort: sharedPort, version: getVersion() });
   });
 
   it('访问管理站点自身的请求不进入抓包列表', async () => {
@@ -469,6 +470,34 @@ describe('共享监听端到端', () => {
     expect(res.status).toBe(200);
     expect(res.headers['x-jproxy']).toBe('1');
     expect(res.body).toBe('target:/api/status');
+  });
+
+  it('不开放通配 CORS，且拒绝跨站 Origin 的管理端写请求', async () => {
+    const status = await fetch(`http://127.0.0.1:${sharedPort}/api/status`);
+    expect(status.headers.get('access-control-allow-origin')).toBeNull();
+
+    const url = `http://127.0.0.1:${sharedPort}/api/captures/pause`;
+    const denied = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'http://evil.example' },
+      body: JSON.stringify({ paused: true })
+    });
+    expect(denied.status).toBe(403);
+    expect(captures.isPaused).toBe(false);
+
+    const sameOrigin = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: `http://127.0.0.1:${sharedPort}` },
+      body: JSON.stringify({ paused: true })
+    });
+    expect(sameOrigin.status).toBe(200);
+    expect(captures.isPaused).toBe(true);
+    await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ paused: false })
+    });
+    expect(captures.isPaused).toBe(false);
   });
 
   it('OPTIONS /api/* 与其他方法一样受 loopback 限制', async () => {

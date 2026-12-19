@@ -84,6 +84,19 @@ describe('正向代理（HTTP）', () => {
     expect(result.headers['x-rule']).toBe('yes');
   });
 
+  it('204 / 304 响应不写 content-length', async () => {
+    proxy = await startForwardProxy({ port: 0, mitm: false, rules: '127.0.0.1  statusCode://204' });
+    const noContent = await requestThroughProxy(proxy.listeningPort, targetPort);
+    expect(noContent.status).toBe(204);
+    expect(noContent.headers['content-length']).toBeUndefined();
+
+    await proxy.close();
+    proxy = await startForwardProxy({ port: 0, mitm: false, rules: '127.0.0.1  statusCode://304' });
+    const notModified = await requestThroughProxy(proxy.listeningPort, targetPort);
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers['content-length']).toBeUndefined();
+  });
+
   it('redirect 规则直接返回，不访问上游', async () => {
     proxy = await startForwardProxy({
       port: 0,

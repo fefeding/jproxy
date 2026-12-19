@@ -79,6 +79,8 @@ export interface HostStatus {
   rules: number;
   captures: number;
   capturesPaused?: boolean;
+  /** 当前宿主能否设置系统代理；本地编辑器实例无宿主 API，仅复用 CLI 实例时可用 */
+  systemProxySupported?: boolean;
   pid: number;
   owner?: 'cli' | 'vscode' | 'unknown';
   shared?: boolean;

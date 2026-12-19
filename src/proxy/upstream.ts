@@ -119,16 +119,25 @@ function collect(
 ): void {
   const chunks: Buffer[] = [];
   let settled = false;
+  let timer: NodeJS.Timeout | undefined;
+  // 响应超时按「空闲」计算：每收到一块数据重新计时，慢速大响应不会被总时长误杀
+  const arm = (): void => {
+    if (timer) clearTimeout(timer);
+    timer = startTimer(responseTimeout, `upstream response timeout after ${responseTimeout}ms`, (err) =>
+      res.destroy(err)
+    );
+  };
   const finish = (fn: () => void) => {
     if (settled) return;
     settled = true;
     if (timer) clearTimeout(timer);
     fn();
   };
-  const timer = startTimer(responseTimeout, `upstream response timeout after ${responseTimeout}ms`, (err) =>
-    res.destroy(err)
-  );
-  res.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+  arm();
+  res.on('data', (chunk: Buffer) => {
+    chunks.push(Buffer.from(chunk));
+    arm();
+  });
   res.on('end', () => {
     finish(() =>
       resolve({
@@ -265,6 +274,8 @@ export function connectUpstream(
 
 /** http2:// 上游的 session 池：按 target + TLS 校验策略复用，避免每请求重新握手 */
 const h2SessionPool = new Map<string, http2.ClientHttp2Session>();
+/** 使用会话池的代理实例数；降到 0 时销毁池化连接 */
+let poolOwners = 0;
 
 interface Http2Lease {
   session: http2.ClientHttp2Session;
@@ -343,6 +354,26 @@ export function closeHttp2SessionPool(): void {
   h2SessionPool.clear();
 }
 
+/** 当前池化的上游 h2 会话数，供诊断与回归测试断言 */
+export function http2SessionPoolSize(): number {
+  return h2SessionPool.size;
+}
+
+/**
+ * 登记一个会话池使用者（代理实例）。最后一个使用方关闭时自动销毁池化连接，
+ * 避免生产进程关闭后残留的 h2 会话挂住事件循环；多实例共享时不会误杀其他实例的连接。
+ */
+export function acquireHttp2Pool(): () => void {
+  poolOwners += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    poolOwners -= 1;
+    if (poolOwners <= 0) closeHttp2SessionPool();
+  };
+}
+
 /** 只在失败时淘汰 session；成功请求保留连接供下次复用 */
 function releaseHttp2Session(lease: Http2Lease, broken: boolean): void {
   if (!broken) return;
@@ -370,6 +401,11 @@ async function requestHttp2(
     let req: http2.ClientHttp2Stream | undefined;
     let settled = false;
     let responseTimer: NodeJS.Timeout | undefined;
+    // 超时按流上最后一次活动重新计时，避免长响应被绝对时长截断
+    const arm = (): void => {
+      if (responseTimer) clearTimeout(responseTimer);
+      responseTimer = startTimer(responseTimeout, `HTTP/2 response timeout after ${responseTimeout}ms`, fail);
+    };
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
@@ -382,7 +418,7 @@ async function requestHttp2(
       releaseHttp2Session(lease, true);
       reject(err);
     };
-    responseTimer = startTimer(responseTimeout, `HTTP/2 response timeout after ${responseTimeout}ms`, fail);
+    arm();
     const flat: Record<string, string> = {};
     const forbidden = new Set(['host', 'connection', 'transfer-encoding', 'keep-alive', 'upgrade', 'proxy-connection', 'http2-settings', 'te']);
     for (const [key, value] of Object.entries(headers)) {
@@ -409,8 +445,12 @@ async function requestHttp2(
         if (!key.startsWith(':')) plain[key] = Array.isArray(value) ? value.join(', ') : String(value);
       }
       responseHeaders = plain;
+      arm();
     });
-    req.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    req.on('data', (chunk: Buffer) => {
+      chunks.push(Buffer.from(chunk));
+      arm();
+    });
     req.on('end', () => {
       if (settled) return;
       settled = true;
@@ -558,8 +598,10 @@ export function writeClientResponse(
   const safeHeaders = { ...headers };
   delete safeHeaders['transfer-encoding'];
   delete safeHeaders['connection'];
-  // 统一写 content-length，避免空 body 响应依赖 connection close 语义
-  safeHeaders['content-length'] = String(body.length);
+  // 统一写 content-length，避免空 body 响应依赖 connection close 语义；
+  // 204/304 按 RFC 不得携带该头（HEAD 保留，用于表达本应返回的实体长度）
+  if (statusCode !== 204 && statusCode !== 304) safeHeaders['content-length'] = String(body.length);
+  else delete safeHeaders['content-length'];
   res.writeHead(statusCode, safeHeaders);
   res.end(method === 'HEAD' || statusCode === 204 || statusCode === 304 ? undefined : body);
 }
