@@ -7,6 +7,7 @@
 import forge from 'node-forge';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
@@ -33,6 +34,30 @@ function attributes(commonName: string): forge.pki.CertificateField[] {
     { name: 'commonName', value: commonName },
     { name: 'organizationName', value: 'jproxy' },
     { name: 'organizationalUnitName', value: 'jproxy MITM' }
+  ];
+}
+
+/** 去掉主机名端口；IPv6 字面量（含 [::1]:443）不能被 :\d+ 误截断 */
+export function normalizeCertHost(hostname: string): string {
+  const text = hostname.trim().toLowerCase();
+  const bracket = /^\[([^\]]+)\](?::\d+)?$/.exec(text);
+  if (bracket) return bracket[1];
+  if (net.isIP(text)) return text;
+  return text.replace(/:\d+$/, '');
+}
+
+/** subjectAltName 条目（forge 扩展参数） */
+export interface SanAltName {
+  type: number;
+  value?: string;
+  ip?: string;
+}
+
+/** 生成叶子证书的 SAN：DNS 名称 + IP 地址（IPv4 与 IPv6 均使用 type 7） */
+export function sanAltNamesForHost(host: string): SanAltName[] {
+  return [
+    { type: 2, value: host },
+    ...(net.isIP(host) ? [{ type: 7, ip: host }] : [])
   ];
 }
 
@@ -85,9 +110,9 @@ export class CertificateManager {
     return new CertificateManager(await ensureCA(dir));
   }
 
-  /** 签发（或复用）域名证书。hostname 可带端口，自动去除 */
+  /** 签发（或复用）域名/ IP 证书。hostname 可带端口，IPv6 会自动识别 */
   sign(hostname: string): LeafMaterial {
-    const host = hostname.replace(/:\d+$/, '').toLowerCase();
+    const host = normalizeCertHost(hostname);
     const cached = this.cache.get(host);
     if (cached) return cached;
 
@@ -105,10 +130,7 @@ export class CertificateManager {
       { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
       {
         name: 'subjectAltName',
-        altNames: [
-          { type: 2, value: host }, // DNS
-          ...(/^\d+\.\d+\.\d+\.\d+$/.test(host) ? [{ type: 7, ip: host }] : [])
-        ]
+        altNames: sanAltNamesForHost(host)
       }
     ]);
     cert.sign(this.caKey, forge.md.sha256.create());

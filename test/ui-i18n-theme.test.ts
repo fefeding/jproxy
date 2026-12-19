@@ -233,3 +233,50 @@ describe('theme 默认跟随系统深浅色', () => {
     expect(script).toContain("setAttribute('data-theme'");
   });
 });
+
+describe('theme 跟随编码工具主题', () => {
+  it('auto 模式优先采用宿主主题，而非系统偏好', () => {
+    prefersDark = false;
+    theme.setHostTheme('dark');
+    expect(theme.getResolvedMode()).toBe('dark');
+    expect(documentElement.getAttribute('data-theme')).toBe('dark');
+
+    theme.setHostTheme('light');
+    expect(theme.getResolvedMode()).toBe('light');
+    expect(documentElement.getAttribute('data-theme')).toBe('light');
+
+    theme.setHostTheme(undefined);
+    expect(theme.getResolvedMode()).toBe('light'); // 回退系统偏好
+    prefersDark = true;
+    expect(theme.getResolvedMode()).toBe('dark');
+  });
+
+  it('手动 light/dark 不受宿主主题影响', () => {
+    theme.setHostTheme('dark');
+    theme.setMode('light');
+    expect(theme.getResolvedMode()).toBe('light');
+    expect(documentElement.getAttribute('data-theme-mode')).toBe('light');
+
+    theme.setHostTheme('light');
+    expect(theme.getResolvedMode()).toBe('light');
+    expect(documentElement.getAttribute('data-theme-mode')).toBe('light');
+  });
+
+  it('宿主主题变化时通知订阅者，且 data-theme-mode 标记跟随来源', () => {
+    let notified = 0;
+    const off = theme.subscribeTheme(() => notified++);
+    expect(documentElement.getAttribute('data-theme-mode')).toBe('auto');
+    theme.setHostTheme('dark');
+    expect(notified).toBe(1);
+    theme.setHostTheme('dark'); // 相同值不重复通知
+    expect(notified).toBe(1);
+    off();
+  });
+
+  it('bootstrap 脚本支持宿主主题入参并写入 data-theme-mode', () => {
+    const script = theme.themeBootstrapScript('dark');
+    expect(script).toContain("var h='dark'");
+    expect(script).toContain("setAttribute('data-theme-mode'");
+    expect(script).toContain("h==='dark'");
+  });
+});

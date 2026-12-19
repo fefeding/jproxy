@@ -50,6 +50,11 @@
           "default": 9981,
           "description": "%config.proxyPort%"
         },
+        "jproxy.h2Port": {
+          "type": "number",
+          "default": 0,
+          "description": "%config.h2Port%"
+        },
         "jproxy.mitm": {
           "type": "boolean",
           "default": true,

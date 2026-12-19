@@ -140,6 +140,12 @@ export interface ForwardProxyOptions {
   caDir?: string;
   /** 上游代理（未被规则覆盖时使用） */
   upstreamProxy?: string;
+  /**
+   * 可选独立 h2c 明文监听器（port:0 由系统分配，实际端口见 ForwardProxy.h2ListeningPort）。
+   * 主 listener 保持 HTTP/1.1，避免 HTTP/2 preface 与 CONNECT / WebSocket upgrade 争用同一个解析器；
+   * MITM TLS 则通过 ALPN 协商 h2 / http/1.1，无需额外端口。
+   */
+  h2Port?: number;
   /** 抓包回调 */
   onCapture?: (ctx: RequestContext) => void;
   /** 请求日志 */
@@ -150,7 +156,7 @@ export interface ForwardProxyOptions {
 export interface ReverseRoute {
   /** 监听路径前缀，默认 '/' */
   path?: string;
-  /** 目标地址，支持 http:// https:// http2:// ws:// */
+  /** 目标地址，支持 http:// https:// http2://（TLS h2） h2c://（明文 prior-knowledge h2） ws:// */
   target: string;
   /** 是否改写 Host 头为目标 host */
   changeOrigin?: boolean;

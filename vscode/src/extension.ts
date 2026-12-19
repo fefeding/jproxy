@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import http from 'node:http';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -33,6 +34,8 @@ import {
 import type { CaptureSummary, InstanceInfo, RuleValidation } from '@jproxy/core';
 import type { RuleOption } from '@jproxy/core/ui/console-app';
 import { getLocale, setLocale, t } from '@jproxy/core/ui/i18n';
+import { themeBootstrapScript } from '@jproxy/core/ui/theme';
+import type { ResolvedMode } from '@jproxy/core/ui/theme';
 import type { HostMessage, HostRequest, HostStatus, NavigateRequest, WebviewMessage } from './protocol';
 import { LocalClient } from './local-client';
 import { sendToAiChat } from './chat-bridge';
@@ -70,6 +73,17 @@ function getNonce(): string {
   return text;
 }
 
+/**
+ * 编码工具的当前主题明暗（VS Code 及 Cursor/Windsurf/Trae/CodeBuddy 等派生工具均支持此 API）。
+ * 高对比度主题按对应明暗归类，具体颜色仍由 webview 内的 --vscode-* 变量提供。
+ */
+function hostThemeMode(): ResolvedMode {
+  const kind = vscode.window.activeColorTheme?.kind;
+  return kind === vscode.ColorThemeKind.Light || kind === vscode.ColorThemeKind.HighContrastLight
+    ? 'light'
+    : 'dark';
+}
+
 function rulesFile(): string {
   // 复用已有实例时，以实例实际使用的规则文件为准（可能是 CLI 的 ~/.jproxy 或另一工作区）。
   if (sharedRulesFile) return sharedRulesFile;
@@ -87,6 +101,23 @@ function valuesFile(): string {
 
 function proxyPort(): number {
   return vscode.workspace.getConfiguration('jproxy').get<number>('proxyPort') || 9981;
+}
+
+/** 0（默认）= 不启动独立 h2c 监听器；仅把合法的正端口传给 ForwardProxy。 */
+function configuredH2Port(): number {
+  const value = vscode.workspace.getConfiguration('jproxy').get<number>('h2Port') || 0;
+  return Number.isInteger(value) && value > 0 && value <= 65535 ? value : 0;
+}
+
+/**
+ * 实际 h2c 监听端口，只报告真实运行状态：
+ * - 本扩展启动的实例读 ForwardProxy.h2ListeningPort；
+ * - 共享/CLI 实例仅从远端 /api/status 的 h2Port 回填，绝不把本地配置当成已启用。
+ */
+function runningH2Port(): number {
+  if (proxy) return proxy.h2ListeningPort || 0;
+  if (sharedClient && remoteStatus && typeof remoteStatus.h2Port === 'number') return remoteStatus.h2Port;
+  return 0;
 }
 
 async function readRules(): Promise<string> {
@@ -361,6 +392,7 @@ function statusPayload(): HostStatus {
   const running = isRunning();
   const shared = !!sharedClient;
   const remote = shared ? remoteStatus : undefined;
+  const remotePaused = remote && typeof remote.capturesPaused === 'boolean' ? remote.capturesPaused : undefined;
   const remoteNum = (key: string): number | undefined =>
     remote && typeof remote[key] === 'number' ? (remote[key] as number) : undefined;
   const remoteStr = (key: string): string | undefined =>
@@ -368,10 +400,13 @@ function statusPayload(): HostStatus {
   return {
     running,
     port: runningPort(),
+    h2Port: runningH2Port(),
     managePort: 0,
     rulesFile: rulesFile(),
     rules: proxy ? proxy.engine.getRuleSet().rules.length : (remoteNum('rules') ?? 0),
     captures: shared ? (remoteNum('captures') ?? lastCaptureCount) : captures.size,
+    // 复用实例尚未同步到状态时不报 false，避免覆盖 UI 刚恢复的暂停偏好。
+    capturesPaused: remotePaused ?? (shared ? undefined : captures.isPaused),
     pid: sharedInfo?.pid || process.pid,
     owner: ownerLabel(),
     shared,
@@ -486,8 +521,11 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
       if (instance.pid !== process.pid) {
         throw new Error(describeInstanceResolution({ kind: 'self', info: instance, status: { open: true, jproxy: true } }));
       }
+      const h2Port = configuredH2Port();
       const created = new ForwardProxy({
         port,
+        // 0 = 禁用：不要传 h2Port，否则核心会启动系统分配端口的 h2c 监听器。
+        ...(h2Port > 0 ? { h2Port } : {}),
         mitm: vscode.workspace.getConfiguration('jproxy').get<boolean>('mitm') !== false,
         caDir: defaultCADir(),
         rules: stored.raw,
@@ -626,6 +664,42 @@ async function showInstallCaHint(): Promise<void> {
   channel.show();
 }
 
+/** 复用 CLI 实例时把 UI 操作转发给管理 API（LocalClient 只覆盖已有只读/规则接口）。 */
+async function remoteAction(route: string, body: unknown): Promise<void> {
+  const client = sharedClient;
+  if (!client) throw new Error('no shared instance');
+  const payload = JSON.stringify(body);
+  await new Promise<void>((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: client.port,
+        path: route,
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          if ((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300) return resolve();
+          let message = '';
+          try {
+            message = (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { message?: string }).message || '';
+          } catch {
+            /* 非 JSON 响应忽略 */
+          }
+          reject(new Error(message || `local jProxy returned ${res.statusCode}`));
+        });
+      }
+    );
+    req.setTimeout(2000, () => req.destroy(new Error('local jProxy request timed out')));
+    req.once('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
 async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
   const client = sharedClient!;
   switch (request.method) {
@@ -670,6 +744,13 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
       return statusPayload();
     case 'installCa':
       await showInstallCaHint();
+      return { ok: true };
+    case 'setSystemProxy':
+      await remoteAction('/api/system-proxy', { address: request.address });
+      return { ok: true };
+    case 'setCapturePaused':
+      await remoteAction('/api/captures/pause', { paused: request.paused });
+      postStatus();
       return { ok: true };
     default:
       throw new Error(`unknown method: ${(request as { method: string }).method}`);
@@ -766,7 +847,11 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       postCaptures();
       return { ok: true };
     case 'exportHar':
-      return toHar(request.ids?.length ? captures.pick(request.ids) : captures.filter(request.query, 500, request.rule));
+      return toHar(
+        request.ids?.length ? captures.pick(request.ids) : captures.filter(request.query, 500, request.rule),
+        undefined,
+        !!request.ids?.length
+      );
     case 'startProxy':
       await startProxy(statusBar);
       return statusPayload();
@@ -776,18 +861,28 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
     case 'installCa':
       await showInstallCaHint();
       return { ok: true };
+    case 'setSystemProxy':
+      // VSCode 没有设置系统代理的宿主 API；复用 CLI 实例时走上面的管理 API。
+      // 抛出提示让界面展示错误 toast，避免误报「已设置」。
+      throw new Error(t('overview.systemProxyHint'));
+    case 'setCapturePaused':
+      captures.setPaused(request.paused);
+      postStatus();
+      return { ok: true };
     default:
       throw new Error(`unknown method: ${(request as { method: string }).method}`);
   }
 }
 
-function dashboardHtml(bundle: string): string {
+function dashboardHtml(bundle: string, hostMode: ResolvedMode): string {
   const nonce = getNonce();
   const safeBundle = bundle.replace(/<\/script/gi, '<\\/script');
-  // 首屏同步主题与语言，避免 bundle 执行前闪一下；默认跟随系统
-  const bootstrap = `(function(){try{var r=document.documentElement;var m=localStorage.getItem('jproxy-theme');if(m!=='light'&&m!=='dark'&&m!=='auto')m='auto';var dark=m==='dark'||(m==='auto'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);r.setAttribute('data-theme',dark?'dark':'light');r.style.colorScheme=dark?'dark':'light';var l=localStorage.getItem('jproxy-locale');if(!l){l=(navigator.language||'').toLowerCase().indexOf('zh')===0?'zh-CN':(navigator.language||'').toLowerCase().indexOf('en')===0?'en-US':'zh-CN';}else if(l!=='zh-CN'&&l!=='en-US'){l='zh-CN';}r.lang=l;}catch(e){}})();`;
+  // 首屏同步主题与语言，避免 bundle 执行前闪一下；auto 跟随编码工具主题
+  const themeBoot = themeBootstrapScript(hostMode);
+  const localeBoot = `(function(){try{var r=document.documentElement;var l=localStorage.getItem('jproxy-locale');if(!l){l=(navigator.language||'').toLowerCase().indexOf('zh')===0?'zh-CN':(navigator.language||'').toLowerCase().indexOf('en')===0?'en-US':'zh-CN';}else if(l!=='zh-CN'&&l!=='en-US'){l='zh-CN';}r.lang=l;}catch(e){}})();`;
+  const bootstrap = `${themeBoot}${localeBoot}`;
   return `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8">
+<html lang="zh-CN" data-host-theme="${hostMode}"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>jProxy</title>
 <script nonce="${nonce}">${bootstrap}</script>
@@ -807,6 +902,7 @@ function showDashboard(context: vscode.ExtensionContext, nav?: NavigateRequest):
   }
   if (panel) {
     panel.reveal();
+    post({ kind: 'push', type: 'theme', mode: hostThemeMode() }); // 面板隐藏期间可能已切换工具主题
     postCaptures();
     postStatus();
     if (nav) postNavigate(nav);
@@ -818,7 +914,7 @@ function showDashboard(context: vscode.ExtensionContext, nav?: NavigateRequest):
     retainContextWhenHidden: true,
     localResourceRoots: []
   });
-  panel.webview.html = dashboardHtml(bundle);
+  panel.webview.html = dashboardHtml(bundle, hostThemeMode());
   panel.webview.onDidReceiveMessage((message: WebviewMessage) => {
     void (async () => {
       if ('kind' in message) {
@@ -878,6 +974,10 @@ export function activate(context: vscode.ExtensionContext): void {
       if (event.affectsConfiguration('jproxy.rulesFile')) setupRulesWatcher();
       if (event.affectsConfiguration('jproxy.proxyPort')) void detectExistingInstance();
       syncStatusBar(statusBar);
+    }),
+    // 编码工具切换主题时实时通知面板，auto 模式无需刷新即可跟随
+    vscode.window.onDidChangeActiveColorTheme(() => {
+      post({ kind: 'push', type: 'theme', mode: hostThemeMode() });
     })
   );
 

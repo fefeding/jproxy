@@ -12,27 +12,30 @@ The core is TypeScript. Transport uses Node's built-in `http`/`https`/`tls`/`net
 | --- | --- | --- |
 | HTTP forward proxy | Implemented | Absolute-URL requests; request/response header and body rewriting |
 | HTTPS MITM | Implemented | Local CA, dynamic per-host certificates and SNI; rules apply to decrypted traffic |
-| HTTP/2 upstream | Implemented | `http2://` targets (reverse proxy chain) |
-| WebSocket | Implemented | Forward proxy upgrade tunnel; reverse proxy WS/WSS pass-through |
+| HTTP/2 upstream and client | Implemented | `http2://`/`h2c://` upstreams with session reuse; h2c listener (`h2Port`) and ALPN `h2` on MITM |
+| WebSocket | Implemented | Upgrade tunnels plus RFC6455 frame capture; text frames can be rewritten via `ctx.meta.wsRewrite` |
 | TCP / CONNECT tunnel | Implemented | Raw bidirectional forwarding without MITM |
-| SOCKS5 | Implemented | CONNECT with optional username/password auth |
-| Reverse proxy | Implemented | Path routing, Host rewrite, TLS termination, WS pass-through and rule reuse |
-| Rewrite operators | Implemented | 19 built-ins; custom operators are pluggable |
-| Capture / management UI | Implemented | Built-in web console: rule editor, capture table and plugin list |
+| SOCKS5 | Implemented | CONNECT and UDP ASSOCIATE, optional username/password auth, rules and capture integration |
+| Reverse proxy | Implemented | Path routing, Host rewrite, TLS termination, validated WS/WSS pass-through and rule reuse |
+| Rewrite operators | Implemented | 22 built-ins; custom operators are pluggable |
+| Capture / management UI | Implemented | Web console: rule editor, filtered capture table, multi-format export, pause, live SSE, system proxy and plugin panels |
 | npm module | Implemented | ESM/CJS with `.d.ts` entries |
-| VS Code extension | Implemented | Start/stop proxy, status-bar capture tree, rule editor and dashboard |
-| Client-side h2c / Extended CONNECT | Planned | H2 currently covers upstream targets only |
+| VS Code extension | Implemented | Start/stop proxy, capture tree, rule editor, dashboard and configurable ports |
+| Reliability | Implemented | Connect/response timeouts, aborted-response handling, upstream-proxy Basic auth, IPv6 support |
+| HTTP/2 Extended CONNECT (RFC8441) | Planned | h2c and ALPN h2 are implemented; extended CONNECT is not |
 | Built-in Weinre / Console / Composer tools | Planned | Extendable through `script://` plugin hooks |
-| Rule-level rewriting of arbitrary TCP protocols | Planned | TCP is tunnel-only today |
+| Rule-level rewriting of arbitrary TCP protocols | Planned | TCP/CONNECT remains tunnel-only; SOCKS5 UDP frames are covered |
 
 ## Install and CLI
 
 ```bash
 npm i -g @fefeding/jproxy   # or: npm run build in this repo, then node bin/jproxy.js
-jproxy ca              # generate the root CA and trust it (required for HTTPS capture)
-jproxy start           # start proxy and console, sharing 0.0.0.0:9981 by default
-jproxy start --port 8888 --no-mitm --daemon
-jproxy proxy 127.0.0.1:9981   # set the system proxy (0 disables it; macOS/Windows/GNOME)
+jproxy --version
+jproxy ca                     # generate CA; ca status / ca hint / ca install are also available
+jproxy start                  # proxy and console share one listener (default 9981)
+jproxy start --port 8888 --h2-port 8889 --no-mitm --daemon
+jproxy proxy 127.0.0.1:9981   # set the system proxy (0 disables it; macOS/Windows/GNOME/env)
+jproxy rule list              # list/add/enable/disable/delete/edit rules
 jproxy status
 jproxy stop
 ```
@@ -47,7 +50,8 @@ import { startForwardProxy, startReverseProxy, startSocks5, RuleEngine } from '@
 // Forward proxy (port 0 = OS-assigned; useful in tests)
 const proxy = await startForwardProxy({
   port: 0,
-  mitm: true,
+  h2Port: 0, // optional h2c prior-knowledge listener (0 = OS-assigned)
+  mitm: true, // MITM also negotiates ALPN h2
   rules: `api.example.com  resHeaders://{"x-mock":"true"}  resBody://{"ok":true}`,
   onCapture: (ctx) => console.log(ctx.method, ctx.url, ctx.statusCode)
 });
@@ -59,8 +63,12 @@ const reverse = await startReverseProxy({
   routes: [{ path: '/api', target: 'http://127.0.0.1:3000/v1' }]
 });
 
-// SOCKS5
-const socks = await startSocks5({ port: 1080 });
+// SOCKS5: CONNECT + UDP ASSOCIATE, with the same rule engine and capture callback
+const socks = await startSocks5({
+  port: 1080,
+  rules: 'example.com  resHeaders://{"x-mock":"true"}',
+  onCapture: (ctx) => console.log(ctx.method, ctx.url)
+});
 ```
 
 Use the rule engine on its own, without starting a network service:
@@ -121,6 +129,8 @@ The console Rules page has Simple / Advanced tabs. Simple edits common fields in
 
 Rule priority: `exact > wildcard > regexp > path > all`; same priority follows file order. Lower-priority rules are applied first so more specific rules can override general ones.
 
+For WebSocket upgrades, decoded frames are recorded on `ctx.meta.wsFrames` (`{ direction, opcode, length, text? }`). A script hook or plugin can set `ctx.meta.wsRewrite = (direction, text) => rewrittenText` to rewrite text frames; binary and control frames pass through unchanged.
+
 ## Reverse proxy
 
 In `jproxy.config.json` (`~/.jproxy/config.json`):
@@ -177,7 +187,8 @@ The webview is a **single-file IIFE with inline scripts**; no ESM or dynamic `im
 ```bash
 npm install
 npm run type-check
-npm run test:run     # vitest: 61 tests across rules/proxy/MITM/reverse proxy/WS/SOCKS5/UI
+npm run test:run     # vitest across rules/proxy/MITM/HTTP2/WS frames/SOCKS5 UDP/CLI/UI
+npm run test:coverage # coverage report with enforced thresholds
 npm run build        # Rollup: dist/jproxy.{esm,cjs}, dist/console.js and dist/index.d.ts
 ```
 

@@ -21,6 +21,8 @@ export type HostRequest =
   | { id: number; method: 'exportHar'; query: string; rule?: string; ids?: string[] }
   | { id: number; method: 'startProxy' }
   | { id: number; method: 'stopProxy' }
+  | { id: number; method: 'setSystemProxy'; address: string | null }
+  | { id: number; method: 'setCapturePaused'; paused: boolean }
   | { id: number; method: 'installCa' };
 
 /** Webview → 宿主：界面语言变化通知（宿主状态栏/树视图跟随） */
@@ -41,6 +43,7 @@ export interface NavigateRequest {
 /** 宿主 → Webview 推送 */
 export type HostPush =
   | { kind: 'push'; type: 'notice'; message: string }
+  | { kind: 'push'; type: 'theme'; mode: 'light' | 'dark' }
   | { kind: 'push'; type: 'captures'; items: CaptureSummary[] }
   | {
       kind: 'push';
@@ -69,10 +72,13 @@ export type SimpleMethod = 'getStatus' | 'getRules' | 'getOperators' | 'getPlugi
 export interface HostStatus {
   running: boolean;
   port: number;
+  /** 独立 h2c 监听器的实际端口；0 = 未启用/不可用（共享实例仅按远端状态回填） */
+  h2Port: number;
   managePort: number;
   rulesFile: string;
   rules: number;
   captures: number;
+  capturesPaused?: boolean;
   pid: number;
   owner?: 'cli' | 'vscode' | 'unknown';
   shared?: boolean;
@@ -104,7 +110,7 @@ export type HostPluginsPayload = Array<{
   version?: string;
   operators: string[];
   scripts: string[];
-  ui?: { label?: string; title?: string };
+  ui?: { label?: string; title?: string; viewType?: string };
 }>;
 
 declare global {

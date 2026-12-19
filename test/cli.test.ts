@@ -1,0 +1,214 @@
+import { createRequire } from 'node:module';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  addRule,
+  buildCAInstallCommands,
+  buildForwardProxyOptions,
+  buildMacProxyProbeCommands,
+  buildProxyEnvFallback,
+  buildSystemProxyCommands,
+  daemonArgs,
+  deleteRules,
+  formatProxyEnvFallback,
+  formatRuleList,
+  getVersion,
+  parseFlags,
+  parseMacNetworkServices,
+  parseProxyTarget,
+  pickMacNetworkService,
+  runCLI,
+  setRuleEnabled,
+  waitForPidAlive,
+  waitUntil
+} from '../src/cli';
+import { toHar } from '../src/core/har';
+
+// configDir() is hard-coded to os.homedir()/.jproxy and has no env override, so
+// config/rule persistence dispatch is intentionally not exercised here; these
+// tests cover pure helpers and side-effect-free command dispatch only.
+
+const requireFromTest = createRequire(import.meta.url);
+const packageVersion = (requireFromTest('../package.json') as { version: string }).version;
+
+describe('version source', () => {
+  it('CLI, HAR, and package.json share one version', () => {
+    expect(getVersion()).toBe(packageVersion);
+    const har = JSON.parse(toHar([])) as { log: { creator: { version: string } } };
+    expect(har.log.creator.version).toBe(packageVersion);
+  });
+});
+
+describe('system proxy helpers', () => {
+  it('parses proxy targets', () => {
+    expect(parseProxyTarget(undefined)).toEqual({ host: '127.0.0.1', port: 0 });
+    expect(parseProxyTarget('0')).toEqual({ host: '127.0.0.1', port: 0 });
+    expect(parseProxyTarget('example.com:1234')).toEqual({ host: 'example.com', port: 1234 });
+    expect(parseProxyTarget('http://127.0.0.1')).toEqual({ host: '127.0.0.1', port: 9981 });
+  });
+
+  it('detects an enabled macOS service instead of hardcoding Wi-Fi', () => {
+    const listing = [
+      'An asterisk (*) denotes that a network service is disabled.',
+      'Ethernet',
+      '* Bluetooth PAN',
+      'Wi-Fi'
+    ].join('\n');
+    expect(parseMacNetworkServices(listing)).toEqual(['Ethernet', 'Wi-Fi']);
+    expect(buildMacProxyProbeCommands(['Ethernet'])).toEqual([
+      ['networksetup', ['-getwebproxy', 'Ethernet']]
+    ]);
+    expect(pickMacNetworkService(listing, { Ethernet: 'Enabled: No', 'Wi-Fi': 'Enabled: Yes' })).toBe('Wi-Fi');
+    expect(pickMacNetworkService(listing, {})).toBe('Ethernet');
+    expect(pickMacNetworkService('', {})).toBe('Wi-Fi');
+  });
+
+  it('builds platform commands without executing them', () => {
+    const mac = buildSystemProxyCommands('darwin', '127.0.0.1', 9981, { service: 'USB Ethernet' });
+    expect(mac[0]).toEqual(['networksetup', ['-setwebproxy', 'USB Ethernet', '127.0.0.1', '9981']]);
+    expect(mac.some(([, args]) => args.includes('Wi-Fi'))).toBe(false);
+
+    const linux = buildSystemProxyCommands('linux', '127.0.0.1', 9981);
+    expect(linux[0]).toEqual(['gsettings', ['set', 'org.gnome.system.proxy', 'mode', 'manual']]);
+    expect(linux).toContainEqual(['gsettings', ['set', 'org.gnome.system.proxy.http', 'port', '9981']]);
+
+    const windows = buildSystemProxyCommands('win32', '127.0.0.1', 0);
+    expect(windows[0][1]).toContain('0');
+  });
+
+  it('keeps no_proxy when falling back to environment variables', () => {
+    const fallback = buildProxyEnvFallback('127.0.0.1', 9981, { no_proxy: 'example.com' });
+    expect(fallback.http_proxy).toBe('http://127.0.0.1:9981');
+    expect(fallback.HTTPS_PROXY).toBe('http://127.0.0.1:9981');
+    expect(fallback.no_proxy).toBe('example.com');
+    expect(formatProxyEnvFallback({ http_proxy: 'http://a:b' })).toBe("export http_proxy='http://a:b'");
+  });
+});
+
+describe('CA command helpers', () => {
+  it('builds explicit trust-store commands per platform', () => {
+    expect(buildCAInstallCommands('darwin', '/tmp/ca.pem')[0]).toEqual({
+      command: 'sudo',
+      args: ['-n', 'security', 'add-trusted-cert', '-d', '-r', 'trustRoot', '-k', '/Library/Keychains/System.keychain', '/tmp/ca.pem'],
+      requiresPrivilege: true
+    });
+    expect(buildCAInstallCommands('win32', 'C:\\ca.pem')[0].command).toBe('certutil');
+    const linux = buildCAInstallCommands('linux', '/tmp/ca.pem');
+    expect(linux[0].command).toBe('sudo');
+    expect(linux[0].args).toContain('/usr/local/share/ca-certificates/jproxy.crt');
+    expect(linux[1].args).toContain('update-ca-certificates');
+    expect(() => buildCAInstallCommands('freebsd' as NodeJS.Platform, '/tmp/ca.pem')).toThrow(/not supported/);
+  });
+});
+
+describe('rule mutation helpers', () => {
+  const raw = '# header\nexample.com statusCode://418\n!blocked.com statusCode://403\n```mock\nhello\n```\n';
+
+  it('lists parsed rules with ids and states', () => {
+    const list = formatRuleList(raw);
+    expect(list).toContain('default-1\t[on]\texample.com');
+    expect(list).toContain('default-2\t[off]\tblocked.com');
+  });
+
+  it('adds, enables, disables, and deletes by id or pattern', () => {
+    const added = addRule(raw, 'new.example.com statusCode://200');
+    expect(added).toContain('new.example.com statusCode://200');
+
+    const enabled = setRuleEnabled(raw, 'default-2', true);
+    expect(enabled.changed).toBe(1);
+    expect(enabled.raw).toContain('\nblocked.com statusCode://403');
+
+    const disabled = setRuleEnabled(raw, 'example.com', false);
+    expect(disabled.changed).toBe(1);
+    expect(disabled.raw).toContain('\n!example.com statusCode://418');
+
+    const deleted = deleteRules(raw, 'default-2');
+    expect(deleted.changed).toBe(1);
+    expect(deleted.raw).not.toContain('blocked.com');
+    expect(deleted.raw).toContain('```mock');
+  });
+
+  it('rejects empty additions and unknown selectors', () => {
+    expect(() => addRule(raw, '  ')).toThrow(/must not be empty/);
+    expect(setRuleEnabled(raw, 'missing.example', true).changed).toBe(0);
+  });
+});
+
+describe('lifecycle wait helpers', () => {
+  it('waits until a predicate succeeds with injected delays', async () => {
+    const delays: number[] = [];
+    let calls = 0;
+    const ok = await waitUntil(() => ++calls === 3, 5, 10, async (ms) => { delays.push(ms); });
+    expect(ok).toBe(true);
+    expect(calls).toBe(3);
+    expect(delays).toEqual([10, 10]);
+  });
+
+  it('confirms a spawned pid is alive without checking the real process table', async () => {
+    await expect(waitForPidAlive(4321, () => true, 1, 0, async () => {})).resolves.toBe(true);
+    await expect(waitForPidAlive(4321, () => false, 2, 0, async () => {})).resolves.toBe(false);
+    await expect(waitForPidAlive(undefined, () => true, 1, 0, async () => {})).resolves.toBe(false);
+  });
+});
+
+describe('h2c listener flag', () => {
+  it('parses --h2-port in separated and inline forms', () => {
+    expect(parseFlags(['--h2-port', '9090']).h2Port).toBe(9090);
+    expect(parseFlags(['--h2-port=9091']).h2Port).toBe(9091);
+    expect(parseFlags([]).h2Port).toBeUndefined();
+  });
+
+  it('passes --h2-port through daemon args', () => {
+    expect(daemonArgs(parseFlags(['--h2-port', '9090']))).toEqual(['start', '--h2-port', '9090']);
+    expect(daemonArgs(parseFlags([]))).not.toContain('--h2-port');
+  });
+
+  it('passes --h2-port into ForwardProxy options', () => {
+    const config = { port: 9981, mitm: true };
+    expect(buildForwardProxyOptions(config, parseFlags(['--h2-port', '9090']), '', {}).h2Port).toBe(9090);
+    expect(buildForwardProxyOptions(config, parseFlags([]), '', {}).h2Port).toBeUndefined();
+  });
+
+  it('documents --h2-port in help', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await runCLI(['help']);
+      expect(log.mock.calls.flat().join('\n')).toContain('--h2-port');
+    } finally {
+      log.mockRestore();
+    }
+  });
+});
+
+describe('side-effect-free CLI dispatch', () => {
+  it('prints the shared version for --version and -v', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await runCLI(['--version']);
+      await runCLI(['-v']);
+      expect(log).toHaveBeenNthCalledWith(1, packageVersion);
+      expect(log).toHaveBeenNthCalledWith(2, packageVersion);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('prints help that matches implemented subcommands', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await runCLI(['help']);
+      const text = log.mock.calls.flat().join('\n');
+      expect(text).toContain('jproxy ca status');
+      expect(text).toContain('jproxy rule enable|disable <id-or-pattern>');
+      expect(text).toContain('jproxy --version | -v');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('rejects bad subcommands before touching config files', async () => {
+    await expect(runCLI(['ca', 'nope'])).rejects.toThrow(/unknown ca subcommand/);
+    await expect(runCLI(['rule', 'nope'])).rejects.toThrow(/unknown rule subcommand/);
+    await expect(runCLI(['rule', 'add'])).rejects.toThrow(/rule add requires text/);
+    await expect(runCLI(['bogus'])).rejects.toThrow(/unknown command/);
+  });
+});

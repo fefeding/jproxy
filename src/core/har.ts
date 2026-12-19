@@ -3,7 +3,33 @@
  * @module core/har
  */
 
+import { createRequire } from 'node:module';
 import type { RequestContext } from '../types';
+
+/**
+ * 版本号唯一由根 package.json 提供；dist 和 src 运行时目录不同，所以依次尝试。
+ * 仅在 package.json 不可读（例如裁剪后的发布包）时回退到常量。
+ */
+const requireFromModule = createRequire(import.meta.url);
+const FALLBACK_VERSION = '0.1.1';
+let cachedVersion: string | undefined;
+
+export function getVersion(): string {
+  if (cachedVersion) return cachedVersion;
+  for (const specifier of ['../package.json', '../../package.json', './package.json']) {
+    try {
+      const pkg = requireFromModule(specifier) as { version?: unknown };
+      if (typeof pkg.version === 'string' && pkg.version) {
+        cachedVersion = pkg.version;
+        return cachedVersion;
+      }
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  cachedVersion = FALLBACK_VERSION;
+  return cachedVersion;
+}
 
 interface HarHeader {
   name: string;
@@ -116,16 +142,16 @@ export function toHarEntry(ctx: RequestContext): HarEntry {
 }
 
 /** 多条记录 → HAR 文档 */
-export function toHar(entries: RequestContext[], creator = 'jproxy'): string {
-  const harEntries = entries
-    .slice()
-    .sort((a, b) => a.startedAt - b.startedAt)
-    .map(toHarEntry);
+export function toHar(entries: RequestContext[], creator = 'jproxy', preserveOrder = false): string {
+  const harEntries = (preserveOrder
+    ? entries.slice()
+    : entries.slice().sort((a, b) => a.startedAt - b.startedAt)
+  ).map(toHarEntry);
   return JSON.stringify(
     {
       log: {
         version: '1.2',
-        creator: { name: creator, version: '0.1.0' },
+        creator: { name: creator, version: getVersion() },
         entries: harEntries
       }
     },

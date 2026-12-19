@@ -8,6 +8,15 @@ import { createRuleEditor } from './rule-editor';
 import { createSimpleRuleEditor } from './simple-rules';
 import { getLocale, t, toggleLocale, subscribeLocale, watchSystemLocale, hasExplicitLocale, LOCALE_LABELS } from './i18n';
 import { getMode, getResolvedMode, toggleMode, subscribeTheme, watchThemeChanges, watchSystemTheme } from './theme';
+import { filterCaptureItems } from './capture-filter';
+import {
+  buildCsvExport,
+  buildCurlExport,
+  buildJsonExport,
+  composeCaptureQuery,
+  readPausePreference,
+  writePausePreference
+} from './capture-export';
 import type { RuleIssue, RuleValidation } from '../rules/validate';
 import { defaultRulesComment } from '../rules/reference';
 
@@ -100,7 +109,17 @@ export interface PluginInfo {
   version?: string;
   operators: string[];
   scripts: string[];
-  ui?: { label?: string; title?: string };
+  ui?: { label?: string; title?: string; viewType?: string };
+}
+
+/** 管理端 SSE 推送的轻量事件（不携带完整抓包/规则内容，收到后再按需拉取）。 */
+export interface ConsoleEvent {
+  type: 'captures' | 'status' | 'rules';
+  total?: number;
+  paused?: boolean;
+  change?: string;
+  rules?: number;
+  disconnected?: boolean;
 }
 
 /** 传输层：控制台用 fetch，VSCode webview 用消息桥实现同一接口 */
@@ -119,6 +138,10 @@ export interface ConsoleTransport {
   exportHar(query: string, rule?: string, ids?: string[]): Promise<Blob>;
   setSystemProxy?(address: string | null): Promise<void>;
   installCa?(): Promise<void>;
+  /** 服务端抓包开关；不提供时暂停仅作用于当前界面刷新。 */
+  setCapturePaused?(paused: boolean): Promise<void>;
+  /** SSE 订阅；不支持的宿主（如 VSCode webview）继续用轮询。 */
+  subscribeEvents?(listener: (event: ConsoleEvent) => void): () => void;
 }
 
 function captureCell(key: CaptureColumnKey, item: CaptureSummary): HTMLTableCellElement {
@@ -287,6 +310,35 @@ export function createFetchTransport(): ConsoleTransport {
       const response = await fetch(`/api/export?${captureQuery(query, rule, ids)}`);
       if (!response.ok) throw new Error(`export failed: ${response.status}`);
       return response.blob();
+    },
+    setSystemProxy: async (address) => {
+      await json('/api/system-proxy', jsonInit('POST', { address }));
+    },
+    setCapturePaused: async (paused) => {
+      await json('/api/captures/pause', jsonInit('POST', { paused }));
+    },
+    subscribeEvents: (listener) => {
+      if (typeof EventSource === 'undefined') return () => undefined;
+      const source = new EventSource('/api/events');
+      const onEvent = (event: Event): void => {
+        try {
+          listener(JSON.parse((event as MessageEvent<string>).data) as ConsoleEvent);
+        } catch {
+          /* 忽略畸形推送 */
+        }
+      };
+      const onError = (): void => {
+        // 连接失败时关闭自动重连，交回轮询兜底。
+        listener({ type: 'status', disconnected: true });
+        source.close();
+      };
+      for (const type of ['captures', 'status', 'rules']) source.addEventListener(type, onEvent);
+      source.addEventListener('error', onError);
+      return () => {
+        for (const type of ['captures', 'status', 'rules']) source.removeEventListener(type, onEvent);
+        source.removeEventListener('error', onError);
+        source.close();
+      };
     }
   };
 }
@@ -474,6 +526,10 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   let ruleOptions: RuleOption[] = [];
   let selectedRule = '';
   let captureColumns = loadCaptureColumns();
+  let paused = readPausePreference();
+  let liveEvents = false;
+  let lastEventAt = 0;
+  let systemProxyTouched = false;
   let rulesSplitter: ReturnType<typeof createSplitter> | undefined;
   let capturesSplitter: ReturnType<typeof createSplitter> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -512,11 +568,46 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     langBtn.title = hasExplicitLocale() ? t('common.language') : t('common.followSystem');
     const mode = getMode();
     const icon = mode === 'auto' ? '◐' : getResolvedMode() === 'dark' ? '☾' : '☀';
-    const label = mode === 'auto' ? t('common.system') : t(mode === 'dark' ? 'common.dark' : 'common.light');
+    const label = mode === 'auto'
+      ? t(compact ? 'common.editor' : 'common.system')
+      : t(mode === 'dark' ? 'common.dark' : 'common.light');
     themeBtn.textContent = `${icon} ${label}`;
-    themeBtn.title = mode === 'auto' ? t('common.followSystem') : t('common.theme');
+    themeBtn.title = mode === 'auto'
+      ? t(compact ? 'common.followEditor' : 'common.followSystem')
+      : t('common.theme');
   }
   syncTools();
+
+  // ───── 系统代理快捷控制（仅传输层支持时显示） ─────
+  // 浏览器控制台走 /api/system-proxy；该端点在不支持的宿主会返回 501，届时 toast 展示原因。
+  const systemProxyBar = el('div', 'system-proxy-bar');
+  const systemProxyInput = el('input', 'field') as HTMLInputElement;
+  systemProxyInput.placeholder = t('overview.systemProxyAddress');
+  systemProxyInput.setAttribute('data-i18n-placeholder', 'overview.systemProxyAddress');
+  const systemProxyApply = el('button', 'btn sm primary', t('overview.systemProxyApply')) as HTMLButtonElement;
+  systemProxyApply.setAttribute('data-i18n', 'overview.systemProxyApply');
+  const systemProxyDisable = el('button', 'btn sm', t('overview.systemProxyDisable')) as HTMLButtonElement;
+  systemProxyDisable.setAttribute('data-i18n', 'overview.systemProxyDisable');
+  const systemProxyHint = el('span', 'sub', t('overview.systemProxyHint'));
+  systemProxyHint.setAttribute('data-i18n', 'overview.systemProxyHint');
+  systemProxyBar.append(systemProxyInput, systemProxyApply, systemProxyDisable, systemProxyHint);
+  systemProxyBar.style.display = transport.setSystemProxy ? '' : 'none';
+  systemProxyInput.addEventListener('input', () => (systemProxyTouched = true));
+  async function applySystemProxy(address: string | null): Promise<void> {
+    if (!transport.setSystemProxy) return;
+    try {
+      await transport.setSystemProxy(address);
+      toast(t(address ? 'overview.systemProxyApplied' : 'overview.systemProxyDisabled'), 'ok');
+      void refreshStatus();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
+  }
+  systemProxyApply.addEventListener('click', () => {
+    const address = systemProxyInput.value.trim();
+    if (address) void applySystemProxy(address);
+  });
+  systemProxyDisable.addEventListener('click', () => void applySystemProxy(null));
 
   // ───── 侧栏 ─────
   const sidebar = el('nav', 'sidebar');
@@ -595,6 +686,15 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     return bar;
   }
 
+  /** 抓包页省空间：标题和操作控件同一行，不显示冗长副标题 */
+  function headCompact(titleKey: string, ...controls: HTMLElement[]): HTMLElement {
+    const bar = el('div', 'view-head compact-head');
+    const h = el('h1', undefined, t(titleKey));
+    h.setAttribute('data-i18n', titleKey);
+    bar.append(h, el('span', 'spacer'), ...controls);
+    return bar;
+  }
+
   // ───── 概览 ─────
   const overview = views.get('overview')!;
   overview.appendChild(head('overview.title', 'overview.subtitle'));
@@ -611,7 +711,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
 <p>${t('overview.priority')}</p>`;
     }
     renderHowto();
-    body.append(grid, howto);
+    body.append(grid, systemProxyBar, howto);
     overview.appendChild(body);
     // 语言切换时只重绘这块静态文档，不触碰编辑器
     subscribeLocale(renderHowto);
@@ -623,6 +723,14 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       const port = Number(status.port || 0);
       proxyPill.classList.toggle('on', port > 0);
       proxyPill.lastElementChild!.textContent = port > 0 ? t('topbar.proxyOn', { port }) : t('topbar.proxyOff');
+      if (systemProxyBar.style.display !== 'none' && !systemProxyTouched && port > 0) {
+        systemProxyInput.value = `127.0.0.1:${port}`;
+      }
+      if (typeof status.capturesPaused === 'boolean' && status.capturesPaused !== paused) {
+        paused = status.capturesPaused;
+        writePausePreference(paused);
+        syncPause();
+      }
       const total = Number(status.captures || 0);
       capturePill.lastElementChild!.textContent = t('topbar.captures', { n: total });
       const grid = overview.querySelector('#overview-grid');
@@ -632,6 +740,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
           [t('overview.stats.port'), port > 0 ? String(port) : '—', port > 0 ? 'ok' : ''],
           // 共享端口时控制台与代理同端口，不再重复展示
           ...(status.sharedPort ? [] : [[t('overview.stats.managePort'), String(status.managePort || '—'), ''] as [string, string, string]]),
+          ...(Number(status.h2Port || 0) > 0 ? [[t('overview.stats.h2Port'), String(status.h2Port), ''] as [string, string, string]] : []),
           [t('overview.stats.rules'), String(status.rules ?? 0), ''],
           [t('overview.stats.captures'), String(total), '']
         ];
@@ -880,7 +989,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   const ruleSelect = el('select', 'field rule-filter') as HTMLSelectElement;
   ruleSelect.title = t('captures.ruleFilter');
   ruleSelect.setAttribute('data-i18n-title', 'captures.ruleFilter');
-  ruleSelect.style.maxWidth = '260px';
+  ruleSelect.style.maxWidth = '170px';
   const searchInput = el('input', 'field search') as HTMLInputElement;
   searchInput.placeholder = t('captures.searchPlaceholder');
   searchInput.setAttribute('data-i18n-placeholder', 'captures.searchPlaceholder');
@@ -889,10 +998,96 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   clearBtn.title = t('captures.clearShortcut');
   clearBtn.setAttribute('data-i18n-title', 'captures.clearShortcut');
   clearBtn.setAttribute('aria-keyshortcuts', 'Control+X');
-  const exportBtn = el('button', 'btn', t('captures.export')) as HTMLButtonElement;
-  exportBtn.setAttribute('data-i18n', 'captures.export');
+  const filterToggleBtn = el('button', 'btn', t('captures.filters')) as HTMLButtonElement;
+  filterToggleBtn.setAttribute('data-i18n', 'captures.filters');
+  const exportToggleBtn = el('button', 'btn', t('captures.export')) as HTMLButtonElement;
+  exportToggleBtn.setAttribute('data-i18n', 'captures.export');
+  const exportMenu = el('div', 'column-menu');
+  exportMenu.style.display = 'none';
+  root.appendChild(exportMenu);
+  const exportBtn = el('button', 'btn', 'HAR') as HTMLButtonElement;
+  const exportJsonBtn = el('button', 'btn sm', 'JSON') as HTMLButtonElement;
+  const exportCsvBtn = el('button', 'btn sm', 'CSV') as HTMLButtonElement;
+  const exportCurlBtn = el('button', 'btn sm', 'cURL') as HTMLButtonElement;
+  for (const [button, key] of [
+    [exportJsonBtn, 'captures.exportJson'],
+    [exportCsvBtn, 'captures.exportCsv'],
+    [exportCurlBtn, 'captures.exportCurl']
+  ] as const) {
+    button.title = t(key);
+    button.setAttribute('data-i18n-title', key);
+  }
+  exportMenu.append(exportBtn, exportJsonBtn, exportCsvBtn, exportCurlBtn);
   const pauseBtn = el('button', 'btn', t('captures.pause')) as HTMLButtonElement;
-  capturesView.appendChild(head('captures.title', 'captures.subtitle', columnsBtn, ruleSelect, searchInput, pauseBtn, exportBtn, clearBtn));
+  capturesView.appendChild(headCompact(
+    'captures.title', columnsBtn, ruleSelect, searchInput, filterToggleBtn, pauseBtn, exportToggleBtn, clearBtn
+  ));
+
+  // 结构化过滤条：每个字段都可用右侧 ¬ 按钮取反；空格分隔后交给统一的 q 解析器。
+  const filterBar = el('div', 'capture-filters');
+  const FILTER_BAR_STORAGE = 'jproxy.captureFiltersOpen';
+  filterBar.style.display = globalThis.localStorage?.getItem(FILTER_BAR_STORAGE) === '1' ? 'flex' : 'none';
+  const filterInputs: Record<string, HTMLInputElement> = {};
+  const filterNegated = new Set<string>();
+  function updateFilterBadge(): void {
+    const active = Object.values(filterInputs).some((input) => input.value.trim().length > 0) || filterNegated.size > 0;
+    filterToggleBtn.classList.toggle('active', active || filterBar.style.display === 'flex');
+  }
+  const filterSpecs: Array<[string, string, string]> = [
+    ['host', 'host', 'captures.filterHost'],
+    ['path', 'path', 'captures.filterPath'],
+    ['status', 'status', 'captures.filterStatus'],
+    ['mime', 'mime', 'captures.filterType'],
+    ['duration', 'duration', 'captures.filterDuration']
+  ];
+  function composedCaptureQuery(): string {
+    const tokens = Object.entries(filterInputs).map(([field, input]) => {
+      const value = input.value.trim();
+      return value ? `${filterNegated.has(field) ? '-' : ''}${field}:${value}` : '';
+    });
+    return composeCaptureQuery(searchInput.value, tokens);
+  }
+  for (const [field, token, labelKey] of filterSpecs) {
+    const group = el('label', 'filter-field');
+    const input = el('input', 'field') as HTMLInputElement;
+    input.placeholder = t(labelKey);
+    input.setAttribute('data-i18n-placeholder', labelKey);
+    input.dataset.filterField = token;
+    const negate = el('button', 'btn sm negate', '¬') as HTMLButtonElement;
+    negate.type = 'button';
+    negate.title = t('captures.negate');
+    negate.setAttribute('data-i18n-title', 'captures.negate');
+    negate.addEventListener('click', () => {
+      if (filterNegated.has(field)) filterNegated.delete(field);
+      else filterNegated.add(field);
+      negate.classList.toggle('active', filterNegated.has(field));
+      updateFilterBadge();
+      clearCaptureSelection();
+      void refreshCaptures();
+    });
+    input.addEventListener('input', () => {
+      updateFilterBadge();
+      clearCaptureSelection();
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => void refreshCaptures(), 200);
+    });
+    filterInputs[field] = input;
+    const label = el('span', 'filter-label', t(labelKey));
+    label.setAttribute('data-i18n', labelKey);
+    group.append(label, input, negate);
+    filterBar.appendChild(group);
+  }
+  const filterHint = el('span', 'sub', t('captures.filterHint'));
+  filterHint.setAttribute('data-i18n', 'captures.filterHint');
+  filterBar.appendChild(filterHint);
+  capturesView.appendChild(filterBar);
+  filterToggleBtn.addEventListener('click', () => {
+    const open = filterBar.style.display !== 'flex';
+    filterBar.style.display = open ? 'flex' : 'none';
+    globalThis.localStorage?.setItem(FILTER_BAR_STORAGE, open ? '1' : '0');
+    updateFilterBadge();
+  });
+  updateFilterBadge();
 
   function renderColumnsMenu(): void {
     columnsMenu.innerHTML = '';
@@ -928,6 +1123,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       columnsMenu.style.display = 'none';
       return;
     }
+    exportMenu.style.display = 'none';
     renderColumnsMenu();
     const rect = columnsBtn.getBoundingClientRect();
     columnsMenu.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - 200))}px`;
@@ -1009,7 +1205,6 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     maybeRunPendingRefresh();
   });
 
-  let paused = false;
   let draggingRows = false;
   let dragMoved = false;
   let dragModifiers = false;
@@ -1022,10 +1217,20 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   let refreshPending = false;
   const syncPause = () => {
     pauseBtn.textContent = t(paused ? 'captures.resume' : 'captures.pause');
+    pauseBtn.title = t(paused ? 'captures.pauseHintPaused' : 'captures.pauseHint');
+    pauseBtn.classList.toggle('primary', paused);
   };
   pauseBtn.addEventListener('click', () => {
-    paused = !paused;
+    const next = !paused;
+    paused = next;
+    writePausePreference(next);
     syncPause();
+    void transport.setCapturePaused?.(next)?.catch((err) => {
+      paused = !next;
+      writePausePreference(paused);
+      syncPause();
+      toast((err as Error).message, 'error');
+    });
   });
   const clearAllCaptures = async (): Promise<void> => {
     clearCaptureSelection();
@@ -1035,20 +1240,56 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     renderDetail();
   };
   clearBtn.addEventListener('click', () => void clearAllCaptures());
+  function downloadBlob(blob: Blob, filename: string): void {
+    const url = URL.createObjectURL(blob);
+    const anchor = el('a');
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function downloadText(filename: string, content: string, type: string): void {
+    downloadBlob(new Blob([content], { type }), filename);
+  }
+
+  /** JSON/CSV/cURL 只用 UI 已加载的抓包，不依赖服务端导出接口。 */
+  function exportSource(): CaptureSummary[] {
+    return selectedRows.size
+      ? captures.filter((item) => selectedRows.has(item.id))
+      : filterCaptureItems(captures, composedCaptureQuery(), 500);
+  }
+  function stamp(extension: string): string {
+    return `jproxy-${new Date().toISOString().replace(/[:.]/g, '-')}.${extension}`;
+  }
+  exportJsonBtn.addEventListener('click', () =>
+    downloadText(stamp('json'), buildJsonExport(exportSource()), 'application/json;charset=utf-8'));
+  exportCsvBtn.addEventListener('click', () =>
+    downloadText(stamp('csv'), buildCsvExport(exportSource()), 'text/csv;charset=utf-8'));
+  exportCurlBtn.addEventListener('click', () =>
+    downloadText(stamp('txt'), buildCurlExport(exportSource()), 'text/plain;charset=utf-8'));
+
   async function downloadHar(ids?: string[]): Promise<void> {
     try {
-      const blob = await transport.exportHar(searchInput.value, selectedRule, ids);
-      const url = URL.createObjectURL(blob);
-      const anchor = el('a');
-      anchor.href = url;
-      anchor.download = `jproxy-${Date.now()}.har`;
-      anchor.click();
-      URL.revokeObjectURL(url);
+      const blob = await transport.exportHar(composedCaptureQuery(), selectedRule, ids);
+      downloadBlob(blob, stamp('har'));
     } catch (err) {
       toast((err as Error).message, 'error');
     }
   }
   exportBtn.addEventListener('click', () => void downloadHar());
+  exportToggleBtn.addEventListener('click', () => {
+    if (exportMenu.style.display === 'block') {
+      exportMenu.style.display = 'none';
+      return;
+    }
+    columnsMenu.style.display = 'none';
+    const rect = exportToggleBtn.getBoundingClientRect();
+    exportMenu.style.left = `${Math.max(4, Math.min(rect.right - 160, window.innerWidth - 180))}px`;
+    exportMenu.style.top = `${rect.bottom + 4}px`;
+    exportMenu.style.display = 'block';
+  });
+  exportMenu.addEventListener('click', () => { exportMenu.style.display = 'none'; });
 
   async function sendSelectionToAi(ids: string[]): Promise<void> {
     if (!options.onSendToAi) return;
@@ -1200,7 +1441,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       return;
     }
     try {
-      const data = await transport.getCaptures(searchInput.value, selectedRule);
+      const data = await transport.getCaptures(composedCaptureQuery(), selectedRule);
       captures = data.items;
       renderCaptureTable();
       capturePill.lastElementChild!.textContent = t('topbar.captures', { n: data.total });
@@ -1509,16 +1750,40 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       card.innerHTML = `<h3>${t('plugins.emptyTitle')}</h3><p>${t('plugins.emptyHint')}</p>`;
       pluginCards.appendChild(card);
     }
+    // viewType 决定插件面板归属：只渲染元数据（标题/版本/操作符与脚本名）。
+    // 第三方脚本资源与 CSP 加载暂不支持，这里绝不注入 <script> 或加载外部资产。
+    const panels = new Map<string, HTMLElement>();
     for (const plugin of plugins) {
       const card = el('div', 'card');
-      card.append(el('h3', undefined, plugin.name), el('div', 'ver', plugin.version || ''));
-      if (plugin.ui?.title) card.appendChild(el('p', undefined, plugin.ui.title));
+      const title = plugin.ui?.title || plugin.ui?.label || plugin.name;
+      card.append(el('h3', undefined, title), el('div', 'ver', plugin.version || ''));
+      if (title !== plugin.name) card.appendChild(el('p', 'sub', plugin.name));
       const tags = el('div', 'tags');
-      for (const name of plugin.operators) tags.appendChild(el('span', 'tag', `${name}://`));
-      for (const name of plugin.scripts) tags.appendChild(el('span', 'tag', `script://${name}`));
+      const opNames = plugin.operators.length
+        ? plugin.operators.map((name) => `${name}://`)
+        : [t('plugins.noOperators')];
+      const scriptNames = plugin.scripts.length
+        ? plugin.scripts.map((name) => `script://${name}`)
+        : [t('plugins.noScripts')];
+      for (const name of [...opNames, ...scriptNames]) tags.appendChild(el('span', 'tag', name));
       card.appendChild(tags);
-      pluginCards.appendChild(card);
+      const viewType = plugin.ui?.viewType?.trim();
+      if (viewType) {
+        let panel = panels.get(viewType);
+        if (!panel) {
+          panel = el('div', 'plugin-panel');
+          panel.append(
+            el('h3', undefined, `${t('plugins.viewType')}: ${viewType}`),
+            el('p', 'sub', t('plugins.assetsNote'))
+          );
+          panels.set(viewType, panel);
+        }
+        panel.appendChild(card);
+      } else {
+        pluginCards.appendChild(card);
+      }
     }
+    for (const panel of panels.values()) pluginCards.appendChild(panel);
     if (ops.custom.length) {
       const card = el('div', 'card');
       card.append(el('h3', undefined, t('plugins.custom')));
@@ -1642,8 +1907,31 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   const unwatchSystemTheme = watchSystemTheme();
   const unwatchSystemLocale = watchSystemLocale();
 
+  // SSE 可用时按需拉取；不可用时保留原有 3s 轮询兜底。
+  const offEvents = transport.subscribeEvents?.((event) => {
+    if (event.disconnected) {
+      liveEvents = false;
+      return;
+    }
+    liveEvents = true;
+    lastEventAt = Date.now();
+    if (event.type === 'rules') {
+      void loadRules();
+      return;
+    }
+    if (event.type === 'status' && typeof event.paused === 'boolean' && event.paused !== paused) {
+      paused = event.paused;
+      writePausePreference(paused);
+      syncPause();
+    }
+    void refreshStatus();
+    if (view === 'captures') void refreshCaptures();
+  });
+
   // ───── 初始化 ─────
   void (async () => {
+    // localStorage 中的暂停状态在刷新后恢复到服务端，避免界面与抓包开关不一致。
+    if (paused) await transport.setCapturePaused?.(true).catch(() => undefined);
     await refreshStatus();
     try {
       operators = (await transport.getOperators()).builtin;
@@ -1665,6 +1953,9 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     renderDetail();
     switchView(view);
     pollTimer = setInterval(() => {
+      // 推送静默超过 10s（如服务端重启）也退回轮询。
+      if (liveEvents && Date.now() - lastEventAt < 10000) return;
+      liveEvents = false;
       void refreshStatus();
       if (view === 'captures') void refreshCaptures();
     }, 3000);
@@ -1676,6 +1967,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       clearTimeout(searchTimer);
       clearTimeout(toastTimer);
       clearTimeout(valuesValidateTimer);
+      offEvents?.();
       offLocale();
       offTheme();
       unwatchTheme();

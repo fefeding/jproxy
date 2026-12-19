@@ -7,11 +7,13 @@ name: Build and Release jProxy VSIX
 #
 # The extension lives in the `vscode/` subdirectory and bundles the root ../src TypeScript
 # directly (no npm dependency on the published @fefeding/jproxy package). A dedicated
-# `vsix-v*` tag prefix is used so VSIX releases never collide with the library/npm versions.
+# `vsix-v*` tag prefix is used so VSIX releases never collide with the library/npm versions;
+# `npm-v*` tags publish the library and skip the VSIX jobs.
 on:
   push:
     tags:
       - 'vsix-v*'
+      - 'npm-v*'
     branches:
       - main
   pull_request:
@@ -55,10 +57,56 @@ jobs:
       - name: Run library tests
         run: npm run test:run
 
+      - name: Run coverage thresholds
+        run: npm run test:coverage
+
       - name: Verify publish contents
         run: npm pack --dry-run
 
+  # Publish the library to npm on npm-v* tags. Tag version must match the root package.json.
+  npm-publish:
+    needs: library
+    if: startsWith(github.ref, 'refs/tags/npm-v')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify tag matches library version
+        run: |
+          PKG_VER="$(node -p "require('./package.json').version")"
+          TAG="${GITHUB_REF_NAME#npm-v}"
+          if [ "$PKG_VER" != "$TAG" ]; then
+            echo "::error::Git tag '${GITHUB_REF_NAME}' does not match package.json version '${PKG_VER}'. Bump the version before tagging."
+            exit 1
+          fi
+
+      - name: Install library dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build library
+        run: npm run build
+
+      - name: Run library tests
+        run: npm run test:run
+
+      - name: Publish to npm
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
   build:
+    if: ${{ !startsWith(github.ref, 'refs/tags/npm-v') }}
     runs-on: ubuntu-latest
     needs: library
     steps:

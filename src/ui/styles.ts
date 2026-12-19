@@ -74,6 +74,8 @@ a{color:var(--jp-accent)}
 .view-head h1{margin:0;font-size:15px;font-weight:600}
 .view-head .sub{color:var(--jp-muted);font-size:12px}
 .view-head .spacer{flex:1}
+.view-head.compact-head{padding:8px 20px;gap:8px}
+.btn.active{border-color:var(--jp-accent);background:var(--jp-accent-soft);color:var(--jp-accent)}
 .view-body{flex:1;min-height:0;display:flex;overflow:hidden}
 .btn{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:7px;border:1px solid var(--jp-border);background:var(--jp-panel-2);color:var(--jp-fg);cursor:pointer;font-size:12.5px;font-weight:500;white-space:nowrap}
 .btn:hover{border-color:var(--jp-accent)}
@@ -260,4 +262,17 @@ select.field.rule-filter{min-width:150px;font-size:12.5px}
 .app.compact .pill{display:none}
 .app.compact .sidebar{display:none}
 .app.compact .main{grid-column:1;grid-row:2}
+/* 系统代理与抓包过滤条 */
+.system-proxy-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 12px;margin:0 0 12px;border:1px solid var(--jp-border);border-radius:8px;background:var(--jp-panel)}
+.system-proxy-bar .field{max-width:240px}
+.system-proxy-bar .sub{font-size:11.5px;color:var(--jp-muted)}
+.capture-filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 20px;border-bottom:1px solid var(--jp-border);background:var(--jp-panel)}
+.filter-field{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--jp-muted)}
+.filter-field .field{width:110px;padding:4px 7px;font-size:12px}
+.filter-field .negate{padding:2px 7px;min-width:26px;justify-content:center;font-size:14px;color:var(--jp-muted)}
+.filter-field .negate.active{background:var(--jp-danger);border-color:var(--jp-danger);color:#fff}
+.capture-filters>.sub{font-size:11px;color:var(--jp-muted)}
+.plugin-panel{flex:1;min-width:280px;padding:10px 12px;border:1px solid var(--jp-border);border-radius:8px;background:var(--jp-panel-2)}
+.plugin-panel h3{margin:0 0 4px;font-size:13px}
+.plugin-panel .card{margin-bottom:8px}
 `;

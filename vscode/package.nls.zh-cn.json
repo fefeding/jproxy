@@ -3,6 +3,7 @@
   "description": "基于规则的 HTTP/HTTPS/WebSocket 调试代理与抓包工具，可在 VS Code 内编辑规则、查看流量并模拟响应。",
   "config.title": "jProxy",
   "config.proxyPort": "HTTP/HTTPS 正向代理与控制台端口",
+  "config.h2Port": "独立 h2c（明文 HTTP/2 prior-knowledge）监听端口；0 表示禁用（重启代理后生效）",
   "config.mitm": "启用 HTTPS 拦截（需信任 jProxy 根证书）",
   "config.rulesFile": "自定义规则文件路径（为空时使用工作区 .jproxy/rules.txt）",
   "command.startProxy": "jProxy: 启动代理",

@@ -14,6 +14,22 @@ import { RuleEngine } from '../rules/engine';
 import { applyPlugins } from '../plugin/index';
 import { createRequestContext, finishContext } from './context';
 import { connectUpstream, requestUpstream, writeClientResponse } from './upstream';
+import { WebSocketFrameTap, readWebSocketUpgrade } from './ws-frame';
+
+/** 双向转发并传播 error / close；可选 WebSocket 帧 tap 在两个方向上做抓包与改写 */
+function tunnel(a: Socket, b: Socket, tap?: WebSocketFrameTap): void {
+  const pipe = (from: Socket, to: Socket, direction: 'in' | 'out') => {
+    from.on('data', (chunk: Buffer) => {
+      const bytes = tap ? tap.consume(direction, Buffer.from(chunk)) : chunk;
+      if (bytes.length && !to.destroyed) to.write(bytes);
+    });
+    from.on('error', () => to.destroy());
+    from.on('close', () => to.destroy());
+  };
+  // a = 上游 socket，b = 客户端 socket
+  pipe(a, b, 'out');
+  pipe(b, a, 'in');
+}
 
 function selectRoute(routes: ReverseRoute[], pathname: string): ReverseRoute | undefined {
   const candidates = routes.filter((route) => {
@@ -138,8 +154,19 @@ export class ReverseProxy implements ProxyHandle {
     const incoming = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const ctx = this.createContext(req, incoming, true);
     clientSocket.on('error', () => undefined);
+    let upstreamSocket: Socket | undefined;
+    let tunnelled = false;
+    let captured = false;
+    // 隧道建立后等连接关闭再抓包，确保 ctx.meta.wsFrames 已填充
+    const captureOnce = () => {
+      if (captured) return;
+      captured = true;
+      finishContext(ctx);
+      this.options.onCapture?.(ctx);
+    };
     try {
       await this.engine.applyRequest(ctx);
+      const tap = new WebSocketFrameTap(ctx, { onLog: this.options.onLog });
       const matched = this.routeFor(ctx);
       if (!matched) throw new Error(`no reverse route for ${incoming.pathname}`);
       const { route, target } = matched;
@@ -148,6 +175,8 @@ export class ReverseProxy implements ProxyHandle {
       if (route.changeOrigin !== false) ctx.reqHeaders.host = target.host;
 
       const socket = await connectUpstream(ctx.upstreamUrl, undefined, ctx);
+      upstreamSocket = socket;
+      socket.on('error', () => undefined);
       const lines = [
         `${ctx.method} ${target.pathname}${target.search} HTTP/1.1`,
         ...Object.entries(ctx.reqHeaders).map(([key, value]) => `${key}: ${value}`),
@@ -155,15 +184,29 @@ export class ReverseProxy implements ProxyHandle {
         ''
       ];
       socket.write(lines.join('\r\n'));
-      if (head.length) socket.write(head);
-      socket.pipe(clientSocket);
-      clientSocket.pipe(socket);
+      if (head.length) socket.write(tap.consume('in', head));
+      // 必须先确认 101 响应合法，才开始双向转发
+      const handshake = await readWebSocketUpgrade(socket, ctx.reqHeaders['sec-websocket-key']);
+      clientSocket.write(handshake.header);
+      const earlyFrames = tap.consume('out', handshake.rest);
+      if (earlyFrames.length) clientSocket.write(earlyFrames);
+      tunnel(socket, clientSocket, tap);
+      tunnelled = true;
+      if (socket.destroyed || clientSocket.destroyed) {
+        captureOnce();
+      } else {
+        socket.once('close', captureOnce);
+        clientSocket.once('close', captureOnce);
+      }
+      socket.resume();
     } catch (err) {
       ctx.error = (err as Error).message;
+      upstreamSocket?.destroy();
+      this.options.onLog?.(`WebSocket upgrade failed: ${ctx.error}`);
       if (!clientSocket.destroyed) clientSocket.end(`HTTP/1.1 502 Bad Gateway\r\n\r\n${ctx.error}`);
+      captureOnce();
     } finally {
-      finishContext(ctx);
-      this.options.onCapture?.(ctx);
+      if (!tunnelled) captureOnce();
     }
   }
 

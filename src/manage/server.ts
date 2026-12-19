@@ -17,6 +17,12 @@ import { getOperatorReference, testPattern, validateRules } from '../rules';
 import { toHar } from '../core/har';
 import { consoleHtml } from './console';
 
+/**
+ * 与根目录 package.json 的 version 保持一致；管理端在运行时不读取 package.json，
+ * 避免 core 打包依赖外部 JSON / 产生循环依赖。升级版本时请同步此常量。
+ */
+const VERSION = '0.1.1';
+
 export interface ManageServerOptions {
   port: number;
   host?: string;
@@ -38,7 +44,7 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
     'cache-control': 'no-store',
     'access-control-allow-origin': '*',
     'access-control-allow-headers': 'content-type',
-    'access-control-allow-methods': 'GET,PUT,DELETE,OPTIONS'
+    'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS'
   });
   res.end(body);
 }
@@ -91,11 +97,74 @@ function ruleOptions(rules: ProxyRule[]): RuleOption[] {
 export class ManageServer implements ProxyHandle {
   private readonly options: ManageServerOptions;
   private readonly server: http.Server;
+  private readonly eventClients = new Set<ServerResponse>();
+  private readonly eventTimers = new Map<ServerResponse, ReturnType<typeof setInterval>>();
+  private unsubscribeCaptures?: () => void;
   private port = 0;
 
   constructor(options: ManageServerOptions) {
     this.options = options;
     this.server = http.createServer((req, res) => void this.handle(req, res));
+    // SSE 只复用管理服务器的现有 listener（共享端口时由代理侧做 loopback 限制），不另开监听端口。
+    this.unsubscribeCaptures = options.captures.subscribe((event) => {
+      this.broadcast('captures', { type: 'captures', total: event.total, paused: event.paused, change: event.type });
+    });
+  }
+
+  /** 向已连接的控制台推送轻量事件；无连接时为空操作。 */
+  private broadcast(type: string, payload: Record<string, unknown>): void {
+    if (!this.eventClients.size) return;
+    const frame = `event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of this.eventClients) {
+      try {
+        client.write(frame);
+      } catch {
+        /* 断开的连接由 close 事件清理 */
+      }
+    }
+  }
+
+  /** GET /api/events：EventSource 长连接，浏览器侧不可用时自动回退轮询。 */
+  private openEventStream(req: IncomingMessage, res: ServerResponse): void {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no'
+    });
+    res.write(`retry: 2000\nevent: status\ndata: ${JSON.stringify({
+      type: 'status',
+      captures: this.options.captures.size,
+      paused: this.options.captures.isPaused
+    })}\n\n`);
+    this.eventClients.add(res);
+    const timer = setInterval(() => {
+      try {
+        res.write(': heartbeat\n\n');
+      } catch {
+        res.end();
+      }
+    }, 15000);
+    this.eventTimers.set(res, timer);
+    const cleanup = (): void => {
+      clearInterval(timer);
+      this.eventTimers.delete(res);
+      this.eventClients.delete(res);
+      res.removeListener('close', cleanup);
+      res.removeListener('error', cleanup);
+    };
+    res.once('close', cleanup);
+    res.once('error', cleanup);
+    req.once('aborted', () => res.end());
+  }
+
+  private closeEventStreams(): void {
+    for (const [client, timer] of this.eventTimers) {
+      clearInterval(timer);
+      client.end();
+    }
+    this.eventTimers.clear();
+    this.eventClients.clear();
   }
 
   async listen(): Promise<this> {
@@ -151,12 +220,17 @@ export class ManageServer implements ProxyHandle {
       if (pathname === '/api/status' && req.method === 'GET') {
         return sendJson(res, 200, {
           product: PRODUCT_NAME,
-          version: '0.1.0',
+          version: VERSION,
           captures: this.options.captures.size,
+          capturesPaused: this.options.captures.isPaused,
           rules: this.options.engine.getRuleSet().rules.length,
           operators: this.extraOperators(),
           ...(this.options.getStatus?.() || {})
         });
+      }
+
+      if (pathname === '/api/events' && req.method === 'GET') {
+        return this.openEventStream(req, res);
       }
 
       if (pathname === '/api/rules') {
@@ -188,6 +262,7 @@ export class ManageServer implements ProxyHandle {
           } catch (err) {
             return sendJson(res, 500, { message: `规则已生效，但写入文件失败：${(err as Error).message}` });
           }
+          this.broadcast('rules', { type: 'rules', rules: this.options.engine.getRuleSet().rules.length });
           return sendJson(res, 200, { ok: true, validation });
         }
       }
@@ -248,6 +323,23 @@ export class ManageServer implements ProxyHandle {
         }
       }
 
+      // 注意：必须先于 /api/captures/:id 匹配，否则 pause 会被当成抓包 id。
+      if (pathname === '/api/captures/pause') {
+        if (req.method === 'GET') return sendJson(res, 200, { paused: this.options.captures.isPaused });
+        if (req.method === 'POST') {
+          let body: { paused?: unknown };
+          try {
+            body = JSON.parse(await readBody(req)) as { paused?: unknown };
+          } catch {
+            return sendJson(res, 400, { message: '请求体不是合法 JSON' });
+          }
+          if (typeof body.paused !== 'boolean') return sendJson(res, 400, { message: 'paused must be a boolean' });
+          this.options.captures.setPaused(body.paused);
+          this.broadcast('status', { type: 'status', capturesPaused: body.paused });
+          return sendJson(res, 200, { ok: true, paused: body.paused });
+        }
+      }
+
       const captureMatch = /^\/api\/captures\/([A-Za-z0-9-]+)(?:\/(har))?$/.exec(pathname);
       if (captureMatch) {
         const ctx = this.options.captures.get(captureMatch[1]);
@@ -304,7 +396,7 @@ export class ManageServer implements ProxyHandle {
         const ids = (searchParams.get('ids') || '').split(',').filter(Boolean);
         const list = ids.length ? this.options.captures.pick(ids) : this.options.captures.filter(query, 500, rule);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-        return sendDownload(res, `jproxy-${stamp}.har`, toHar(list));
+        return sendDownload(res, `jproxy-${stamp}.har`, toHar(list, undefined, ids.length > 0));
       }
 
       if (pathname === '/api/system-proxy' && req.method === 'POST') {
@@ -330,6 +422,9 @@ export class ManageServer implements ProxyHandle {
   }
 
   async close(): Promise<void> {
+    this.closeEventStreams();
+    this.unsubscribeCaptures?.();
+    this.unsubscribeCaptures = undefined;
     if (!this.server.listening) return;
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }

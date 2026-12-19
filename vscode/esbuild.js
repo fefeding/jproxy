@@ -12,6 +12,7 @@ const alias = {
   '@jproxy/core': path.resolve(ROOT, 'src/index.ts'),
   '@jproxy/core/ui/console-app': path.resolve(ROOT, 'src/ui/console-app.ts'),
   '@jproxy/core/ui/i18n': path.resolve(ROOT, 'src/ui/i18n.ts'),
+  '@jproxy/core/ui/theme': path.resolve(ROOT, 'src/ui/theme.ts'),
   '@jproxy/core/ui/styles': path.resolve(ROOT, 'src/ui/styles.ts')
 };
 

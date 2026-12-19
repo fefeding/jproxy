@@ -13,6 +13,10 @@ import type { ServerResponse } from 'node:http';
 import type { RequestContext } from '../types';
 import { lowerHeaders, normalizeProxyAddress } from '../core/util';
 
+/** 默认连接超时 10s、响应/握手超时 30s；设置为 0 可关闭对应超时 */
+const DEFAULT_CONNECT_TIMEOUT = 10_000;
+const DEFAULT_RESPONSE_TIMEOUT = 30_000;
+
 export interface UpstreamResponse {
   statusCode: number;
   headers: Record<string, string>;
@@ -21,45 +25,183 @@ export interface UpstreamResponse {
 
 export interface UpstreamOptions {
   rejectUnauthorized?: boolean;
+  /** TCP 连接建立超时（毫秒） */
+  connectTimeout?: number;
+  /** 等待响应头 / 响应体 / 握手的最大空闲时间（毫秒） */
+  responseTimeout?: number;
+}
+
+interface ProxyEndpoint {
+  host: string;
+  port: number;
+  /** 形如 `Basic dXNlcjpwYXNz`，仅用于代理请求 */
+  authHeader?: string;
+}
+
+function decodeCredential(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+}
+
+/** 解析代理地址中的 user:pass@ 前缀，避免把凭据误当作主机名 */
+function parseUpstreamProxy(proxy: string): ProxyEndpoint {
+  let text = proxy.trim();
+  let authHeader: string | undefined;
+  const at = text.lastIndexOf('@');
+  if (at !== -1) {
+    const raw = text.slice(0, at).replace(/^[a-z][a-z\d+.-]*:\/\//i, '');
+    text = text.slice(at + 1);
+    const colon = raw.indexOf(':');
+    const username = decodeCredential(colon === -1 ? raw : raw.slice(0, colon));
+    const password = decodeCredential(colon === -1 ? '' : raw.slice(colon + 1));
+    authHeader = `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`;
+  }
+  const address = normalizeProxyAddress(text, 80);
+  return { ...address, authHeader };
+}
+
+/** URL.hostname 对 IPv6 保留方括号，而 net.connect / tls.connect 需要裸地址 */
+function cleanHost(host: string): string {
+  return host.replace(/^\[|\]$/g, '');
+}
+
+/** 保证 Promise 只 settle 一次；后续 aborted / close / error 事件被安全忽略 */
+function guard<T>(
+  resolve: (value: T) => void,
+  reject: (err: Error) => void
+): [(value: T) => void, (err: Error) => void] {
+  let settled = false;
+  return [
+    (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    },
+    (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    }
+  ];
+}
+
+function startTimer(timeout: number, message: string, onTimeout: (err: Error) => void): NodeJS.Timeout | undefined {
+  if (!Number.isFinite(timeout) || timeout <= 0) return undefined;
+  return setTimeout(() => onTimeout(new Error(message)), timeout);
+}
+
+/** 连接建立阶段限时；连接后改为 socket 空闲超时，避免误伤长连接隧道 */
+function applyRequestTimeouts(req: http.ClientRequest, connectTimeout: number, responseTimeout: number): () => void {
+  const timer = startTimer(connectTimeout, `upstream connect timeout after ${connectTimeout}ms`, (err) =>
+    req.destroy(err)
+  );
+  const onSocket = () => {
+    if (timer) clearTimeout(timer);
+    if (Number.isFinite(responseTimeout) && responseTimeout > 0) {
+      req.setTimeout(responseTimeout, () => req.destroy(new Error(`upstream response timeout after ${responseTimeout}ms`)));
+    }
+  };
+  if (req.socket) onSocket();
+  else req.once('socket', onSocket);
+  return () => {
+    if (timer) clearTimeout(timer);
+  };
 }
 
 function collect(
   res: http.IncomingMessage,
   resolve: (value: UpstreamResponse) => void,
-  reject: (err: Error) => void
+  reject: (err: Error) => void,
+  responseTimeout = DEFAULT_RESPONSE_TIMEOUT
 ): void {
   const chunks: Buffer[] = [];
+  let settled = false;
+  const finish = (fn: () => void) => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    fn();
+  };
+  const timer = startTimer(responseTimeout, `upstream response timeout after ${responseTimeout}ms`, (err) =>
+    res.destroy(err)
+  );
   res.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
   res.on('end', () => {
-    resolve({
-      statusCode: res.statusCode || 502,
-      headers: lowerHeaders(res.headers as Record<string, string | string[] | undefined>),
-      body: Buffer.concat(chunks)
-    });
+    finish(() =>
+      resolve({
+        statusCode: res.statusCode || 502,
+        headers: lowerHeaders(res.headers as Record<string, string | string[] | undefined>),
+        body: Buffer.concat(chunks)
+      })
+    );
   });
-  res.on('error', reject);
+  // aborted / close 也必须让 Promise settle，否则半开连接会永久挂住调用方
+  res.on('aborted', () => finish(() => reject(new Error('upstream response aborted'))));
+  res.on('close', () => finish(() => reject(new Error('upstream response closed before completion'))));
+  res.on('error', (err: Error) => finish(() => reject(err)));
 }
 
 /** 通过 HTTP 代理建立到目标的 TCP 隧道（CONNECT） */
-export function connectViaProxy(proxy: string, targetHost: string, targetPort: number): Promise<net.Socket> {
-  const address = normalizeProxyAddress(proxy, 80);
+export function connectViaProxy(
+  proxy: string,
+  targetHost: string,
+  targetPort: number,
+  options: UpstreamOptions = {}
+): Promise<net.Socket> {
+  const { host: proxyHost, port, authHeader } = parseUpstreamProxy(proxy);
+  const target = cleanHost(targetHost);
+  const host = cleanHost(proxyHost);
+  const connectTimeout = options.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT;
+  const responseTimeout = options.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT;
   return new Promise((resolve, reject) => {
-    const socket = net.connect(address.port, address.host);
-    const onError = (err: Error) => reject(err);
+    const socket = net.connect(port, host);
+    let settled = false;
+    let connectTimer: NodeJS.Timeout | undefined;
+    let responseTimer: NodeJS.Timeout | undefined;
+    const clearTimers = () => {
+      if (connectTimer) clearTimeout(connectTimer);
+      if (responseTimer) clearTimeout(responseTimer);
+    };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      socket.destroy();
+      reject(err);
+    };
+    const onError = (err: Error) => fail(err);
+    const onClose = () => fail(new Error('upstream proxy closed connection before CONNECT result'));
+    connectTimer = startTimer(connectTimeout, `upstream proxy connect timeout after ${connectTimeout}ms`, fail);
     socket.once('error', onError);
+    socket.once('close', onClose);
     socket.once('connect', () => {
+      if (connectTimer) clearTimeout(connectTimer);
+      connectTimer = undefined;
+      responseTimer = startTimer(responseTimeout, `upstream proxy CONNECT timeout after ${responseTimeout}ms`, fail);
+      const authority = net.isIP(target) === 6 ? `[${target}]` : target;
+      const authorization = authHeader ? `Proxy-Authorization: ${authHeader}\r\n` : '';
       socket.write(
-        `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\n` +
-          `Host: ${targetHost}:${targetPort}\r\n\r\n`
+        `CONNECT ${authority}:${targetPort} HTTP/1.1\r\n` +
+          `Host: ${authority}:${targetPort}\r\n` +
+          authorization +
+          '\r\n'
       );
     });
     let buffer = '';
     socket.on('data', function onData(chunk: Buffer) {
+      if (settled) return;
       buffer += chunk.toString('latin1');
       const end = buffer.indexOf('\r\n\r\n');
       if (end === -1) return;
+      clearTimers();
+      settled = true;
       socket.off('data', onData);
       socket.off('error', onError);
+      socket.off('close', onClose);
+      socket.on('error', () => undefined);
       const status = /^HTTP\/1\.[01] (\d{3})/.exec(buffer.slice(0, end));
       if (!status || Number(status[1]) !== 200) {
         socket.destroy();
@@ -80,54 +222,175 @@ function rememberTarget(ctx: RequestContext | undefined, socket: net.Socket | un
 }
 
 /** 直连目标（可选经代理）建立 TCP 隧道，供 WebSocket / 纯 TCP 使用 */
-export function connectUpstream(targetUrl: string, upstreamProxy?: string, ctx?: RequestContext): Promise<net.Socket> {
+export function connectUpstream(
+  targetUrl: string,
+  upstreamProxy?: string,
+  ctx?: RequestContext,
+  options: UpstreamOptions = {}
+): Promise<net.Socket> {
   const url = new URL(targetUrl);
   const port = Number(url.port) || (url.protocol === 'wss:' || url.protocol === 'https:' ? 443 : 80);
-  if (upstreamProxy) return connectViaProxy(upstreamProxy, url.hostname, port);
-  return new Promise((resolve, reject) => {
-    const socket = net.connect(port, url.hostname);
-    socket.once('error', reject);
-    socket.once('connect', () => {
-      socket.off('error', reject);
-      rememberTarget(ctx, socket);
-      resolve(socket);
-    });
+  const connectTimeout = options.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT;
+  const targetHost = cleanHost(url.hostname);
+  const promise = upstreamProxy
+    ? connectViaProxy(upstreamProxy, targetHost, port, options)
+    : new Promise<net.Socket>((resolve, reject) => {
+        const socket = net.connect(port, targetHost);
+        let settled = false;
+        let timer: NodeJS.Timeout | undefined;
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          socket.destroy();
+          reject(err);
+        };
+        timer = startTimer(connectTimeout, `connect timeout after ${connectTimeout}ms`, fail);
+        socket.once('error', fail);
+        socket.once('connect', () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          socket.off('error', fail);
+          socket.on('error', () => undefined);
+          rememberTarget(ctx, socket);
+          resolve(socket);
+        });
+      });
+  return promise.catch((err: Error) => {
+    if (ctx) ctx.error = err.message;
+    throw err;
   });
+}
+
+/** http2:// 上游的 session 池：按 target + TLS 校验策略复用，避免每请求重新握手 */
+const h2SessionPool = new Map<string, http2.ClientHttp2Session>();
+
+interface Http2Lease {
+  session: http2.ClientHttp2Session;
+  key: string;
+}
+
+function http2Target(url: URL): { scheme: string; authority: string } {
+  const authority = `${cleanHost(url.hostname)}${url.port ? `:${url.port}` : ''}`;
+  // http2:// 沿用历史 TLS 语义；h2c:// 使用 prior-knowledge 明文连接
+  const scheme = url.protocol === 'http2:' || url.protocol === 'https:' ? 'https' : 'http';
+  return { scheme, authority };
+}
+
+/** 获取可复用的 session；新建时保留原有的连接超时语义 */
+function acquireHttp2Session(url: URL, options: UpstreamOptions, connectTimeout: number): Promise<Http2Lease> {
+  const { scheme, authority } = http2Target(url);
+  const rejectUnauthorized = options.rejectUnauthorized ?? false;
+  const key = `${scheme}://${authority}|rejectUnauthorized=${rejectUnauthorized}`;
+  const existing = h2SessionPool.get(key);
+  if (existing && !existing.destroyed) return Promise.resolve({ session: existing, key });
+
+  return new Promise((resolve, reject) => {
+    let session: http2.ClientHttp2Session;
+    try {
+      session = http2.connect(`${scheme}://${authority}`, { rejectUnauthorized });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    h2SessionPool.set(key, session);
+    let settled = false;
+    const drop = () => {
+      if (h2SessionPool.get(key) === session) h2SessionPool.delete(key);
+    };
+    const timer = startTimer(connectTimeout, `HTTP/2 connect timeout after ${connectTimeout}ms`, (err) => {
+      session.destroy(err);
+      fail(err);
+    });
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      drop();
+      try {
+        session.close();
+      } catch {
+        // 连接已销毁
+      }
+      reject(err);
+    };
+    session.once('connect', () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ session, key });
+    });
+    session.once('error', fail);
+    // 池化后的 session 生命周期长于单次请求：常驻 handler 淘汰坏连接并避免未捕获异常
+    session.on('error', drop);
+    session.on('close', drop);
+  });
+}
+
+/** 只在失败时淘汰 session；成功请求保留连接供下次复用 */
+function releaseHttp2Session(lease: Http2Lease, broken: boolean): void {
+  if (!broken) return;
+  if (h2SessionPool.get(lease.key) === lease.session) h2SessionPool.delete(lease.key);
+  try {
+    lease.session.close();
+  } catch {
+    // 连接已销毁
+  }
 }
 
 async function requestHttp2(
   url: URL,
   method: string,
   headers: Record<string, string>,
-  body: Buffer | undefined
+  body: Buffer | undefined,
+  options: UpstreamOptions = {}
 ): Promise<UpstreamResponse> {
+  const connectTimeout = options.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT;
+  const responseTimeout = options.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT;
+  const { scheme, authority } = http2Target(url);
+  const lease = await acquireHttp2Session(url, options, connectTimeout);
+
   return new Promise((resolve, reject) => {
-    const authority = `${url.hostname}${url.port ? `:${url.port}` : ''}`;
-    const scheme = url.protocol === 'http2:' || url.protocol === 'https:' ? 'https' : 'http';
-    const session = http2.connect(`${scheme}://${authority}`);
+    let req: http2.ClientHttp2Stream | undefined;
     let settled = false;
-    session.once('error', (err) => {
-      if (!settled) {
-        settled = true;
-        reject(err);
+    let responseTimer: NodeJS.Timeout | undefined;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      if (responseTimer) clearTimeout(responseTimer);
+      try {
+        req?.close();
+      } catch {
+        // 流可能已关闭
       }
-    });
+      releaseHttp2Session(lease, true);
+      reject(err);
+    };
+    responseTimer = startTimer(responseTimeout, `HTTP/2 response timeout after ${responseTimeout}ms`, fail);
     const flat: Record<string, string> = {};
-    for (const [key, value] of Object.entries(headers)) flat[key.toLowerCase()] = value;
-    const req = session.request({
+    const forbidden = new Set(['host', 'connection', 'transfer-encoding', 'keep-alive', 'upgrade', 'proxy-connection', 'http2-settings', 'te']);
+    for (const [key, value] of Object.entries(headers)) {
+      const lower = key.toLowerCase();
+      // HTTP/2 禁止逐跳头与 host（已由 :authority 表达）
+      if (lower.startsWith(':') || forbidden.has(lower)) continue;
+      flat[lower] = value;
+    }
+    req = lease.session.request({
       ':method': method,
       ':scheme': scheme,
       ':authority': authority,
-      ':path': `${url.pathname}${url.search}`,
+      // 规则里的 target://h2c://host:port 可能没有 pathname，HTTP/2 必须发送 '/'
+      ':path': `${url.pathname || '/'}${url.search}`,
       ...flat
     });
     const chunks: Buffer[] = [];
     let statusCode = 200;
     let responseHeaders: Record<string, string> = {};
-    req.on('response', (headers) => {
-      statusCode = Number(headers[':status']) || 200;
+    req.on('response', (incoming) => {
+      statusCode = Number(incoming[':status']) || 200;
       const plain: Record<string, string> = {};
-      for (const [key, value] of Object.entries(headers)) {
+      for (const [key, value] of Object.entries(incoming)) {
         if (!key.startsWith(':')) plain[key] = Array.isArray(value) ? value.join(', ') : String(value);
       }
       responseHeaders = plain;
@@ -136,16 +399,12 @@ async function requestHttp2(
     req.on('end', () => {
       if (settled) return;
       settled = true;
-      session.close();
+      if (responseTimer) clearTimeout(responseTimer);
       resolve({ statusCode, headers: responseHeaders, body: Buffer.concat(chunks) });
     });
-    req.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        session.close();
-        reject(err);
-      }
-    });
+    req.on('aborted', () => fail(new Error('HTTP/2 response aborted')));
+    req.on('close', () => fail(new Error('HTTP/2 stream closed before completion')));
+    req.on('error', fail);
     req.end(body);
   });
 }
@@ -156,23 +415,48 @@ export async function requestUpstream(
   upstreamProxy?: string,
   options: UpstreamOptions = {}
 ): Promise<UpstreamResponse> {
+  try {
+    return await performUpstreamRequest(ctx, upstreamProxy, options);
+  } catch (err) {
+    ctx.error = (err as Error).message;
+    throw err;
+  }
+}
+
+async function performUpstreamRequest(
+  ctx: RequestContext,
+  upstreamProxy: string | undefined,
+  options: UpstreamOptions
+): Promise<UpstreamResponse> {
   const url = new URL(ctx.upstreamUrl || ctx.url);
   const headers = { ...ctx.reqHeaders };
+  // 代理凭据只能通过 Proxy-Authorization 发给代理，绝不透传到目标站点
+  delete headers['proxy-authorization'];
   headers.host = headers.host || url.host;
   const body = ctx.reqBody && ctx.reqBody.length ? ctx.reqBody : undefined;
+  const connectTimeout = options.connectTimeout ?? DEFAULT_CONNECT_TIMEOUT;
+  const responseTimeout = options.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT;
 
-  if (url.protocol === 'http2:') return requestHttp2(url, ctx.method, headers, body);
+  if (url.protocol === 'http2:' || url.protocol === 'h2c:') {
+    return requestHttp2(url, ctx.method, headers, body, options);
+  }
 
+  const targetHost = cleanHost(url.hostname);
   if (upstreamProxy && (url.protocol === 'https:' || url.protocol === 'wss:')) {
-    const address = normalizeProxyAddress(upstreamProxy, 80);
-    const rawSocket = await connectViaProxy(upstreamProxy, url.hostname, Number(url.port) || 443);
+    const rawSocket = await connectViaProxy(upstreamProxy, targetHost, Number(url.port) || 443, options);
     const secureSocket = tls.connect({
       socket: rawSocket,
-      servername: url.hostname,
+      servername: net.isIP(targetHost) ? undefined : targetHost,
       rejectUnauthorized: options.rejectUnauthorized ?? false
     });
     return new Promise((resolve, reject) => {
-      secureSocket.once('error', reject);
+      const [done, fail] = guard<UpstreamResponse>(resolve, reject);
+      if (Number.isFinite(responseTimeout) && responseTimeout > 0) {
+        secureSocket.setTimeout(responseTimeout, () =>
+          secureSocket.destroy(new Error(`TLS handshake/response timeout after ${responseTimeout}ms`))
+        );
+      }
+      secureSocket.once('error', fail);
       secureSocket.once('secureConnect', () => {
         const agent = new http.Agent({ keepAlive: false });
         agent.createConnection = () => secureSocket;
@@ -184,28 +468,41 @@ export async function requestUpstream(
             agent,
             createConnection: undefined
           },
-          (res) => collect(res, resolve, reject)
+          (res) => {
+            clearConnectTimer();
+            rememberTarget(ctx, res.socket);
+            collect(res, done, fail, responseTimeout);
+          }
         );
-        req.on('error', reject);
+        const clearConnectTimer = applyRequestTimeouts(req, connectTimeout, responseTimeout);
+        req.on('error', fail);
         req.end(body);
       });
     });
   }
 
   if (upstreamProxy) {
-    const address = normalizeProxyAddress(upstreamProxy, 80);
+    const { host, port, authHeader } = parseUpstreamProxy(upstreamProxy);
+    const proxyHeaders = { ...headers };
+    if (authHeader) proxyHeaders['proxy-authorization'] = authHeader;
     return new Promise((resolve, reject) => {
+      const [done, fail] = guard<UpstreamResponse>(resolve, reject);
       const req = http.request(
         {
-          host: address.host,
-          port: address.port,
+          host,
+          port,
           method: ctx.method,
           path: url.toString(),
-          headers
+          headers: proxyHeaders
         },
-        (res) => collect(res, resolve, reject)
+        (res) => {
+          clearConnectTimer();
+          rememberTarget(ctx, res.socket);
+          collect(res, done, fail, responseTimeout);
+        }
       );
-      req.on('error', reject);
+      const clearConnectTimer = applyRequestTimeouts(req, connectTimeout, responseTimeout);
+      req.on('error', fail);
       req.end(body);
     });
   }
@@ -213,9 +510,10 @@ export async function requestUpstream(
   const isHttps = url.protocol === 'https:' || url.protocol === 'wss:';
   const transport = isHttps ? https : http;
   return new Promise((resolve, reject) => {
+    const [done, fail] = guard<UpstreamResponse>(resolve, reject);
     const req = transport.request(
       {
-        hostname: url.hostname,
+        hostname: targetHost,
         port: url.port ? Number(url.port) : undefined,
         method: ctx.method,
         path: `${url.pathname}${url.search}`,
@@ -223,11 +521,13 @@ export async function requestUpstream(
         rejectUnauthorized: options.rejectUnauthorized ?? false
       },
       (res) => {
+        clearConnectTimer();
         rememberTarget(ctx, res.socket);
-        collect(res, resolve, reject);
+        collect(res, done, fail, responseTimeout);
       }
     );
-    req.on('error', reject);
+    const clearConnectTimer = applyRequestTimeouts(req, connectTimeout, responseTimeout);
+    req.on('error', fail);
     req.end(body);
   });
 }

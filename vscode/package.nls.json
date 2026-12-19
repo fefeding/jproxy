@@ -3,6 +3,7 @@
   "description": "Rule-driven HTTP/HTTPS/WebSocket debugging proxy and capture tool. Edit rules, inspect traffic and mock responses inside VS Code.",
   "config.title": "jProxy",
   "config.proxyPort": "Port for the HTTP/HTTPS forward proxy and console",
+  "config.h2Port": "Dedicated h2c (cleartext HTTP/2 prior-knowledge) listener port; 0 disables it (restart the proxy to apply)",
   "config.mitm": "Enable HTTPS interception (requires trusting the jProxy CA)",
   "config.rulesFile": "Custom rules file path (empty = .jproxy/rules.txt in the workspace)",
   "command.startProxy": "jProxy: Start Proxy",

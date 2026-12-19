@@ -12,27 +12,30 @@
 | --- | --- | --- |
 | HTTP 正向代理 | 已实现 | 绝对 URL 请求、请求/响应头体改写 |
 | HTTPS MITM | 已实现 | 本地 CA + 动态域名证书 + SNI，支持规则改写解密后的流量 |
-| HTTP/2 上游 | 已实现 | `http2://` 目标（反向代理链路） |
-| WebSocket | 已实现 | 正向代理升级隧道 + 反向代理 WS/WSS 透传 |
+| HTTP/2 上游与客户端 | 已实现 | `http2://`/`h2c://` 上游并复用 session；h2c 监听端口（`h2Port`）与 MITM ALPN `h2` |
+| WebSocket | 已实现 | 升级隧道 + RFC6455 帧抓包；文本帧可通过 `ctx.meta.wsRewrite` 改写 |
 | TCP / CONNECT 隧道 | 已实现 | 非 MITM 场景纯字节双向转发 |
-| SOCKS5 | 已实现 | CONNECT + 可选用户名/密码认证 |
-| 反向代理 | 已实现 | 路径路由、Host 改写、TLS 终结、WS 透传、规则复用 |
-| 规则改写操作符 | 已实现 | 19 个内置操作符，可插拔注册自定义操作符 |
-| 抓包 / 管理界面 | 已实现 | 内置 Web 控制台：规则编辑、抓包表、插件列表 |
+| SOCKS5 | 已实现 | CONNECT 与 UDP ASSOCIATE，可选用户名/密码认证，接入规则与抓包 |
+| 反向代理 | 已实现 | 路径路由、Host 改写、TLS 终结、校验过的 WS/WSS 透传、规则复用 |
+| 规则改写操作符 | 已实现 | 22 个内置操作符，可插拔注册自定义操作符 |
+| 抓包 / 管理界面 | 已实现 | Web 控制台：规则编辑、抓包多维过滤、多格式导出、暂停、SSE 实时推送、系统代理与插件面板 |
 | npm 模块 | 已实现 | ESM/CJS + `.d.ts` 多入口 |
-| VS Code 插件 | 已实现 | 启停代理、状态栏抓包树、规则编辑与仪表盘 |
-| 客户端侧 h2c / Extended CONNECT | 规划中 | 目前 H2 仅覆盖上游目标 |
+| VS Code 插件 | 已实现 | 启停代理、抓包树、规则编辑、仪表盘与端口配置 |
+| 健壮性 | 已实现 | 连接/响应超时、中断响应处理、上游代理 Basic 认证、IPv6 支持 |
+| HTTP/2 Extended CONNECT (RFC8441) | 规划中 | h2c 与 ALPN h2 已实现，Extended CONNECT 尚未实现 |
 | Weinre / Console / Composer 内置工具 | 规划中 | 可通过 `script://` 插件钩子扩展 |
-| 任意 TCP 协议的规则级改写 | 规划中 | 当前 TCP 仅做隧道转发 |
+| 任意 TCP 协议的规则级改写 | 规划中 | CONNECT 仍是纯隧道；SOCKS5 UDP 帧已覆盖 |
 
 ## 安装与 CLI
 
 ```bash
 npm i -g @fefeding/jproxy   # 或在本仓库 npm run build 后使用 node bin/jproxy.js
-jproxy ca              # 生成根证书，按提示信任（HTTPS 抓包必需）
-jproxy start           # 启动代理与控制台，默认共用 0.0.0.0:9981
-jproxy start --port 8888 --no-mitm --daemon
-jproxy proxy 127.0.0.1:9981   # 设置系统代理（0 关闭；macOS/Windows/GNOME）
+jproxy --version
+jproxy ca                     # 生成根证书；另支持 ca status / ca hint / ca install
+jproxy start                  # 代理与控制台共用一个监听端口（默认 9981）
+jproxy start --port 8888 --h2-port 8889 --no-mitm --daemon
+jproxy proxy 127.0.0.1:9981   # 设置系统代理（0 关闭；macOS/Windows/GNOME/环境变量）
+jproxy rule list              # 另支持 add/enable/disable/delete/edit
 jproxy status
 jproxy stop
 ```
@@ -47,7 +50,8 @@ import { startForwardProxy, startReverseProxy, startSocks5, RuleEngine } from '@
 // 正向代理（端口 0 = 系统分配，便于测试）
 const proxy = await startForwardProxy({
   port: 0,
-  mitm: true,
+  h2Port: 0, // 可选的 h2c 前导知识监听端口（0 = 系统分配）
+  mitm: true, // MITM 同时协商 ALPN h2
   rules: `api.example.com  resHeaders://{"x-mock":"true"}  resBody://{"ok":true}`,
   onCapture: (ctx) => console.log(ctx.method, ctx.url, ctx.statusCode)
 });
@@ -59,8 +63,12 @@ const reverse = await startReverseProxy({
   routes: [{ path: '/api', target: 'http://127.0.0.1:3000/v1' }]
 });
 
-// SOCKS5
-const socks = await startSocks5({ port: 1080 });
+// SOCKS5：CONNECT + UDP ASSOCIATE，共用规则引擎与抓包回调
+const socks = await startSocks5({
+  port: 1080,
+  rules: 'example.com  resHeaders://{"x-mock":"true"}',
+  onCapture: (ctx) => console.log(ctx.method, ctx.url)
+});
 ```
 
 独立使用规则引擎（不启动网络服务）：
@@ -121,6 +129,8 @@ other.example.com/*  http://127.0.0.1:8080  reqHeaders://x-forwarded-proto=https
 
 规则匹配优先级：`exact > wildcard > regexp > path > all`；同级按文件行号，低优先级先应用，因此更具体的规则可覆盖通用规则。
 
+WebSocket 升级后的帧会记录在 `ctx.meta.wsFrames`（`{ direction, opcode, length, text? }`）。脚本钩子或插件可设置 `ctx.meta.wsRewrite = (direction, text) => rewrittenText` 改写文本帧；二进制帧与控制帧原样透传。
+
 ## 反向代理
 
 `jproxy.config.json`（`~/.jproxy/config.json`）中：
@@ -177,7 +187,8 @@ Webview 采用**单文件 IIFE + 内联 script**，不使用 ESM / 动态 import
 ```bash
 npm install
 npm run type-check
-npm run test:run     # vitest，61 项测试覆盖规则/代理/MITM/反向代理/WS/SOCKS5/UI
+npm run test:run     # vitest 覆盖规则/代理/MITM/HTTP2/WS 帧/SOCKS5 UDP/CLI/UI
+npm run test:coverage # 覆盖率报告并启用阈值检查
 npm run build        # Rollup 输出 dist/jproxy.{esm,cjs} + dist/console.js + dist/index.d.ts
 ```
 

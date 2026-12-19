@@ -12,13 +12,17 @@ src/
 │   ├── constants.ts         端口、内置操作符名等常量
 │   ├── util.ts              header 解析、{name} 值解析、代理地址归一
 │   ├── config.ts            ~/.jproxy 配置与 PID 文件持久化
-│   └── capture-store.ts     抓包环形缓冲 + JSON 序列化（body 截 64KB）
+│   ├── instance.ts          多实例发现/PID/停止控制文件
+│   ├── capture-store.ts     抓包环形缓冲 + 过滤/暂停/订阅 + JSON 序列化（body 截 64KB）
+│   └── har.ts               HAR 导出（ Creator 版本与包版本同步）
 │
 ├── rules/
 │   ├── parser.ts            规则文本 → RuleSet；支持注释/禁用/分组/```值块
 │   ├── matcher.ts           exact > wildcard > regexp > path > all 匹配
-│   ├── operators.ts         19 个内置操作符 + script 钩子注册表
+│   ├── operators.ts         22 个内置操作符 + script 钩子注册表
 │   ├── engine.ts            RuleEngine：解析结果 → 分阶段执行操作符
+│   ├── reference.ts         操作符中英文速查表
+│   ├── validate.ts          编辑器实时校验（语法/引用/值块）
 │   └── index.ts             规则子系统 barrel
 │
 ├── plugin/index.ts          插件全局注册表，批量注入 RuleEngine
@@ -27,13 +31,16 @@ src/
 │
 ├── proxy/
 │   ├── context.ts           构造/收尾 RequestContext
-│   ├── upstream.ts          直连 / 经上游代理 / http2 上游；响应写回
-│   ├── forward.ts           HTTP 正向代理、CONNECT、MITM、WS 升级、纯 TCP 隧道
-│   ├── reverse.ts           反向代理：路径路由、Host 改写、TLS、WS
-│   ├── socks5.ts            SOCKS5 CONNECT（含可选用户名/密码）
+│   ├── upstream.ts          直连 / 上游代理认证 / http2+h2c 上游（session 池）/ 超时与中断
+│   ├── forward.ts           HTTP 正向代理、CONNECT、MITM、h2c 监听、WS 帧抓包与改写
+│   ├── ws-frame.ts          RFC6455 帧编解码、101 校验、帧改写钩子
+│   ├── reverse.ts           反向代理：路径路由、Host 改写、TLS、WS 帧校验与透传
+│   ├── socks5.ts            SOCKS5 CONNECT/UDP ASSOCIATE、认证、规则与抓包
 │   └── index.ts             代理子系统 barrel
 │
-└── manage/server.ts         管理 HTTP 服务 + 内置控制台（规则/抓包/插件 API）
+├── ui/                      控制台：console-app / 规则编辑 / 过滤与导出 / i18n / 主题
+│
+└── manage/server.ts         管理 HTTP 服务 + 控制台（规则/抓包/插件/暂停/SSE API）
 
 vscode/                      VS Code 插件（esbuild alias 直接内联 ../src，不依赖 npm 包）
 ├── esbuild.js               extension(cjs,node16) + webview(iife,es2020) 双产物
@@ -41,7 +48,7 @@ vscode/                      VS Code 插件（esbuild alias 直接内联 ../src�
 ├── src/protocol.ts          宿主 ↔ webview 消息类型
 └── src/webview/main.ts      规则编辑 + 抓包表格（单文件 IIFE）
 
-test/                        vitest：规则解析/匹配/操作符、HTTP 代理、MITM、反向代理、WS、SOCKS5
+test/                        vitest：规则全能力、HTTP/HTTP2 代理、MITM、反向代理、WS 帧、SOCKS5 UDP、CLI、UI、健壮性
 bin/jproxy.js                CLI 启动器（ESM，调用 dist/jproxy.esm.js 的 runCLI）
 rollup.config.mjs            ESM + CJS + .d.ts 多产物
 ```
@@ -87,7 +94,10 @@ HTTPS MITM：`CONNECT` 后回复 `200 Connection Established`，把客户端 soc
 
 ## 已知边界
 
-- HTTP/2 只覆盖反向代理的上游目标；客户端侧 h2c / Extended CONNECT 尚未实现。
-- 非 MITM 的 TCP  CONNECT 仅做隧道，不执行规则改写（whistle 同样需要 MITM 才能改 HTTPS）。
+- HTTP/2 支持 h2c 前导知识与 MITM ALPN `h2`，但 Extended CONNECT（RFC8441）尚未实现。
+- h2c 需要独立的 `h2Port` 监听：前导知识 preface 无法与 HTTP/1.1/CONNECT 共用同一 listener；`http2://` / `h2c://` 上游会复用 session。
+- 非 MITM 的 TCP CONNECT 仍仅做隧道，不执行规则改写（whistle 同样需要 MITM 才能改 HTTPS）；SOCKS5 UDP 帧可走规则与抓包。
+- WS 文本帧可通过 `ctx.meta.wsRewrite` 改写，二进制/控制帧原样透传；抓包在隧道关闭时上报。
 - Weinre / Console / Composer 等内置工具未移植，可用 `script://` 插件钩子扩展。
-- 控制台是无构建依赖的极简实现，插件 UI 目前只暴露元数据列表。
+- 插件面板按 `ui.viewType` 展示元数据，尚未加载第三方脚本资产（webview CSP 限制）。
+- JSON/CSV/cURL 导出基于控制台当前已加载的抓包，HAR 由服务端导出。

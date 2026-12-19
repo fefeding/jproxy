@@ -1,6 +1,7 @@
 import { mountConsole } from '@jproxy/core/ui/console-app';
 import { consoleStyles, editorStyles } from '@jproxy/core/ui/styles';
 import { getLocale, subscribeLocale, t } from '@jproxy/core/ui/i18n';
+import { setHostTheme } from '@jproxy/core/ui/theme';
 import type { CaptureDetail, CaptureSummary, ConsoleTransport, OperatorRef, PluginInfo, RuleOption } from '@jproxy/core/ui/console-app';
 import type { RuleValidation } from '@jproxy/core';
 import type { HostMessage, HostRequest, WebviewMessage } from '../protocol';
@@ -12,14 +13,62 @@ declare function acquireVsCodeApi(): {
 const api = acquireVsCodeApi();
 
 // ───── 复用控制台样式 ─────
-// 颜色由 jproxy 的 --jp-* 令牌控制（默认深色，可切换）；这里只把字体映射到 VSCode 设置。
-// 注意：本 style 必须在 consoleStyles 之后注入，否则会被 :root 里的默认字体覆盖。
+// 字体始终沿用编码工具设置；auto 模式下把 --jp-* 颜色令牌映射到 --vscode-* 变量，
+// 让面板跟随 VS Code / Cursor / Windsurf / Trae / CodeBuddy 等工具的当前主题（含实时切换）。
+// 手动 light/dark 仍用 jproxy 自带令牌，因此 :root[data-theme-mode='auto'] 限定作用域。
+// 注意：这些 style 必须在 consoleStyles 之后注入，否则会被 :root 里的默认值覆盖。
 const style = document.createElement('style');
 style.textContent = `${consoleStyles}${editorStyles}`;
 document.head.appendChild(style);
 const themeStyle = document.createElement('style');
-themeStyle.textContent = `:root{--jp-ui:var(--vscode-font-family);--jp-mono:var(--vscode-editor-font-family)}`;
+themeStyle.textContent = `
+:root{--jp-ui:var(--vscode-font-family);--jp-mono:var(--vscode-editor-font-family)}
+:root[data-theme-mode='auto']{
+  --jp-bg:var(--vscode-editor-background);
+  --jp-panel:var(--vscode-sideBar-background,var(--vscode-editor-background));
+  --jp-panel-2:var(--vscode-editorWidget-background,var(--vscode-sideBar-background,var(--vscode-editor-background)));
+  --jp-border:var(--vscode-panel-border,var(--vscode-widget-border,var(--vscode-editor-background)));
+  --jp-fg:var(--vscode-editor-foreground);
+  --jp-muted:var(--vscode-descriptionForeground,var(--vscode-editorLineNumber-foreground,var(--vscode-editor-foreground)));
+  --jp-accent:var(--vscode-focusBorder,var(--vscode-button-background,#3b82f6));
+  --jp-accent-soft:var(--vscode-list-activeSelectionBackground,var(--vscode-list-inactiveSelectionBackground,rgba(59,130,246,.18)));
+  --jp-success:var(--vscode-charts-green,#16a34a);
+  --jp-warning:var(--vscode-charts-orange,#b45309);
+  --jp-danger:var(--vscode-inputValidation-errorBorder,var(--vscode-errorForeground,#ef4444));
+  --jp-info:var(--vscode-charts-blue,#60a5fa);
+  --jp-editor-bg:var(--vscode-editor-background);
+  --jp-gutter-bg:var(--vscode-editorGutter-background,var(--vscode-editor-background));
+  --jp-caret:var(--vscode-editorCursor-foreground,var(--vscode-editor-foreground));
+  --jp-selection:var(--vscode-editor-selectionBackground,rgba(59,130,246,.35));
+  --jp-comment:var(--vscode-descriptionForeground,#6b7a90);
+  --jp-group:var(--vscode-charts-purple,#9333ea);
+  --jp-pattern:var(--vscode-charts-blue,#0284c7);
+  --jp-wildcard:var(--vscode-charts-cyan,#0891b2);
+  --jp-regex:var(--vscode-charts-orange,#d97706);
+  --jp-operator:var(--vscode-charts-purple,#4f46e5);
+  --jp-value:var(--vscode-editor-foreground);
+  --jp-ref:var(--vscode-charts-orange,#b45309);
+  --jp-value-block:var(--vscode-charts-purple,#9333ea);
+  --jp-code-bg:var(--vscode-textCodeBlock-background,rgba(124,77,255,.12));
+  --jp-code-border:var(--vscode-widget-border,rgba(124,77,255,.24));
+  --jp-code-fg:var(--vscode-charts-purple,#a78bfa);
+  --jp-method-get:var(--vscode-charts-green,#34d399);
+  --jp-method-post:var(--vscode-charts-blue,#60a5fa);
+  --jp-method-put:var(--vscode-charts-yellow,#fbbf24);
+  --jp-method-delete:var(--vscode-charts-red,#f87171);
+  --jp-method-connect:var(--vscode-charts-purple,#c084fc);
+  --jp-tooltip-bg:var(--vscode-editorHoverWidget-background,var(--vscode-editorWidget-background,var(--vscode-editor-background)));
+  --jp-tooltip-fg:var(--vscode-editorHoverWidget-foreground,var(--vscode-editor-foreground));
+}
+:root[data-theme-mode='auto'] .btn.primary{color:var(--vscode-button-foreground,#fff)}
+:root[data-theme-mode='auto'] .hl-value-open{background:var(--vscode-textBlockQuote-background,rgba(124,77,255,.08))}
+:root[data-theme-mode='auto'] .hl-value-body{background:var(--vscode-textBlockQuote-background,rgba(124,77,255,.05))}
+`;
 document.head.appendChild(themeStyle);
+
+// 首屏由宿主写入 data-host-theme；auto 模式据此解析明暗（而非系统偏好）
+const hostTheme = document.documentElement.getAttribute('data-host-theme');
+if (hostTheme === 'light' || hostTheme === 'dark') setHostTheme(hostTheme);
 
 // ───── 消息桥 transport ─────
 let nextId = 1;
@@ -49,7 +98,11 @@ type ResultOf<M extends HostRequest['method']> = M extends 'getStatus'
                     ? string
                     : M extends 'installCa'
                       ? void
-                      : unknown;
+                      : M extends 'setSystemProxy'
+                        ? void
+                        : M extends 'setCapturePaused'
+                          ? void
+                          : unknown;
 
 function call<M extends HostRequest['method']>(request: ArgsOf<M>): Promise<ResultOf<M>> {
   const id = nextId++;
@@ -73,8 +126,17 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       }));
     } else if (message.type === 'status') {
       window.dispatchEvent(new CustomEvent('jproxy:status', {
-        detail: { running: message.running, port: message.port, owner: message.owner, shared: message.shared }
+        detail: {
+          running: message.running,
+          port: message.port,
+          h2Port: message.h2Port,
+          owner: message.owner,
+          shared: message.shared,
+          capturesPaused: message.capturesPaused
+        }
       }));
+    } else if (message.type === 'theme') {
+      setHostTheme(message.mode);
     }
     return;
   }
@@ -108,6 +170,12 @@ const transport: ConsoleTransport = {
   exportHar: async (query, rule, ids) => {
     const text = await call({ method: 'exportHar', query, rule, ids });
     return new Blob([text], { type: 'application/json' });
+  },
+  setSystemProxy: async (address) => {
+    await call({ method: 'setSystemProxy', address });
+  },
+  setCapturePaused: async (paused) => {
+    await call({ method: 'setCapturePaused', paused });
   },
   installCa: () => call({ method: 'installCa' })
 };

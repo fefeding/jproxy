@@ -1,6 +1,7 @@
 export { ForwardProxy, startForwardProxy, isRequestContext } from './forward';
 export { ReverseProxy, startReverseProxy, resolveTarget } from './reverse';
 export { Socks5Server, startSocks5 } from './socks5';
+export type { Socks5AdvancedOptions } from './socks5';
 export { RuleEngine } from '../rules/engine';
 export { createRequestContext, finishContext } from './context';
 export { requestUpstream, connectUpstream, connectViaProxy, writeClientResponse } from './upstream';

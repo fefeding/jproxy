@@ -5,34 +5,81 @@
  */
 
 import http from 'node:http';
+import http2 from 'node:http2';
 import net from 'node:net';
 import tls from 'node:tls';
 import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import type { ForwardProxyOptions, ProxyHandle, RequestContext } from '../types';
 import { RuleEngine } from '../rules/engine';
 import { applyPlugins } from '../plugin/index';
 import { CertificateManager, defaultCADir } from '../cert/ca';
 import { createRequestContext, finishContext } from './context';
-import { connectUpstream, connectViaProxy, requestUpstream, writeClientResponse } from './upstream';
+import { connectUpstream, requestUpstream, writeClientResponse } from './upstream';
+import { WebSocketFrameTap } from './ws-frame';
 
-function splitHostPort(target: string): { host: string; port: number } {
-  const match = /^(.+):(\d+)$/.exec(target);
-  if (!match) return { host: target, port: 443 };
+/** 传输层超时配置；ForwardProxyOptions 未声明这些字段，按可选扩展读取，不影响现有调用方 */
+export interface ForwardTimeoutOptions {
+  /** TCP 连接建立超时（毫秒） */
+  connectTimeout?: number;
+  /** 握手 / 响应空闲超时（毫秒） */
+  responseTimeout?: number;
+}
+
+function transportOptions(options: object): ForwardTimeoutOptions {
+  const extended = options as ForwardTimeoutOptions;
+  return { connectTimeout: extended.connectTimeout, responseTimeout: extended.responseTimeout };
+}
+
+/** 解析 CONNECT 目标：兼容 example.com:443、[::1]:443 与裸 IPv6（::1） */
+export function splitHostPort(target: string): { host: string; port: number } {
+  const text = target.trim();
+  const bracket = /^\[([^\]]+)\](?::(\d+))?$/.exec(text);
+  if (bracket) return { host: bracket[1], port: bracket[2] ? Number(bracket[2]) : 443 };
+  // 裸 IPv6 里末尾的 :1 是地址的一部分，不能误当成端口
+  if (net.isIP(text)) return { host: text, port: 443 };
+  const match = /^(.+):(\d+)$/.exec(text);
+  if (!match) return { host: text, port: 443 };
   return { host: match[1], port: Number(match[2]) };
 }
 
-function tunnel(a: Duplex, b: Duplex): void {
-  const pipe = (from: Duplex, to: Duplex) => {
+function authorityFor(host: string, port: number): string {
+  return `${net.isIP(host) === 6 ? `[${host}]` : host}:${port}`;
+}
+
+function tunnel(a: Duplex, b: Duplex, tap?: WebSocketFrameTap): void {
+  const pipe = (from: Duplex, to: Duplex, direction?: 'in' | 'out') => {
     from.on('data', (chunk: Buffer) => {
-      if (!to.destroyed) to.write(chunk);
+      const bytes = tap && direction ? tap.consume(direction, Buffer.from(chunk)) : chunk;
+      if (bytes.length && !to.destroyed) to.write(bytes);
     });
     from.on('error', () => to.destroy());
     from.on('close', () => to.destroy());
   };
-  pipe(a, b);
-  pipe(b, a);
+  // a = 上游 socket，b = 客户端 socket
+  pipe(a, b, 'out');
+  pipe(b, a, 'in');
+}
+
+/** HTTP/2 不允许逐跳头部；统一写 content-length，复用 HTTP/1 的语义 */
+function writeH2ClientResponse(
+  res: Http2ServerResponse,
+  statusCode: number,
+  headers: Record<string, string>,
+  body: Buffer,
+  method = 'GET'
+): void {
+  const safe: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    const lower = key.toLowerCase();
+    if (lower.startsWith(':') || ['connection', 'transfer-encoding', 'keep-alive', 'upgrade', 'proxy-connection', 'http2-settings'].includes(lower)) continue;
+    safe[lower] = value;
+  }
+  safe['content-length'] = String(body.length);
+  res.writeHead(statusCode, safe);
+  res.end(method === 'HEAD' || statusCode === 204 || statusCode === 304 ? Buffer.alloc(0) : body);
 }
 
 export class ForwardProxy implements ProxyHandle {
@@ -40,10 +87,15 @@ export class ForwardProxy implements ProxyHandle {
   private readonly options: ForwardProxyOptions;
   private readonly httpServer: http.Server;
   private readonly mitmServer: http.Server;
+  /** 可选独立 h2c 监听器；主 listener 继续只解析 HTTP/1.1 */
+  private h2cServer?: http2.Http2Server;
+  /** MITM TLS 上 ALPN 协商到 h2 的连接交给该 server 处理 */
+  private mitmH2Server?: http2.Http2Server;
   private tlsServer?: tls.Server;
   private certManager?: CertificateManager;
   private initialized = false;
   private port = 0;
+  private h2Port = 0;
   private readonly sockets = new Set<Duplex>();
 
   constructor(options: ForwardProxyOptions) {
@@ -59,6 +111,23 @@ export class ForwardProxy implements ProxyHandle {
     this.mitmServer = http.createServer((req, res) => void this.handleHttp(req, res, true));
     this.mitmServer.on('upgrade', (req, socket, head) => void this.handleUpgrade(req, socket as Socket, head, true));
 
+    if (typeof options.h2Port === 'number') {
+      // 独立 h2c 监听器：避免把主 HTTP/1 listener 改成 http2 server 而影响 CONNECT / upgrade
+      this.h2cServer = http2.createServer(
+        // Node 运行时支持明文 server 的 HTTP/1 回退；@types/node 20 仅在 SecureServerOptions 上声明该字段
+        { allowHTTP1: true } as http2.SecureServerOptions,
+        (req: Http2ServerRequest | IncomingMessage, res: Http2ServerResponse | ServerResponse) => {
+          if (req instanceof http2.Http2ServerRequest && res instanceof http2.Http2ServerResponse) {
+            void this.handleH2Request(req, res, false);
+          } else {
+            void this.handleHttp(req as IncomingMessage, res as ServerResponse, false);
+          }
+        }
+      );
+      this.h2cServer.on('sessionError', (err) => this.options.onLog?.(`h2c session error: ${err.message}`));
+      this.trackServer(this.h2cServer);
+    }
+
     for (const server of [this.httpServer, this.mitmServer]) {
       server.on('connection', (socket) => {
         this.sockets.add(socket);
@@ -70,16 +139,27 @@ export class ForwardProxy implements ProxyHandle {
     }
   }
 
+  /** 记录 server 上的 socket，close() 时统一销毁，避免长连接阻塞关闭 */
+  private trackServer(server: http.Server | http2.Http2Server): void {
+    server.on('connection', (socket) => {
+      this.sockets.add(socket);
+      socket.on('close', () => this.sockets.delete(socket));
+    });
+  }
+
   /** 初始化 CA / TLS 资源；共享 listener 模式下只调用此方法，不创建额外监听。失败时允许重试。 */
   async init(): Promise<this> {
     if (this.initialized) return this;
     if (this.options.mitm !== false) {
       this.certManager = await CertificateManager.create(this.options.caDir || defaultCADir());
       const defaultCert = this.certManager.sign('localhost');
+      this.mitmH2Server = http2.createServer((req, res) => void this.handleH2Request(req, res, true));
+      this.mitmH2Server.on('sessionError', (err) => this.options.onLog?.(`MITM h2 session error: ${err.message}`));
       this.tlsServer = tls.createServer(
         {
           key: defaultCert.key,
           cert: defaultCert.cert,
+          ALPNProtocols: ['h2', 'http/1.1'],
           SNICallback: (servername, callback) => {
             try {
               callback(null, this.certManager!.sign(servername || 'localhost').secureContext);
@@ -92,7 +172,12 @@ export class ForwardProxy implements ProxyHandle {
           this.sockets.add(socket);
           socket.on('close', () => this.sockets.delete(socket));
           socket.on('error', () => undefined);
-          this.mitmServer.emit('connection', socket);
+          // ALPN h2 交给 http2 server；http/1.1 与 WebSocket 升级仍走原 MITM 解析器
+          if ((socket as tls.TLSSocket).alpnProtocol === 'h2') {
+            this.mitmH2Server!.emit('connection', socket);
+          } else {
+            this.mitmServer.emit('connection', socket);
+          }
         }
       );
       this.tlsServer.on('tlsClientError', () => undefined);
@@ -109,7 +194,20 @@ export class ForwardProxy implements ProxyHandle {
     });
     const address = this.httpServer.address();
     this.port = typeof address === 'object' && address ? address.port : this.options.port;
+    if (this.h2cServer) {
+      await new Promise<void>((resolve, reject) => {
+        this.h2cServer!.once('error', reject);
+        this.h2cServer!.listen(this.options.h2Port, this.options.host || '127.0.0.1', resolve);
+      });
+      const h2Address = this.h2cServer.address();
+      this.h2Port = typeof h2Address === 'object' && h2Address ? h2Address.port : (this.options.h2Port as number);
+    }
     return this;
+  }
+
+  /** 独立 h2c 监听器的实际端口；未配置 h2Port 时为 0 */
+  get h2ListeningPort(): number {
+    return this.h2Port;
   }
 
   /** 共享 listener 模式下回填实际监听端口，供 status 使用。 */
@@ -196,7 +294,11 @@ export class ForwardProxy implements ProxyHandle {
         ctx.resHeaders = ctx.shortCircuit.headers;
         ctx.resBody = ctx.shortCircuit.body;
       } else {
-        const response = await requestUpstream(ctx, ctx.upstreamProxy || this.options.upstreamProxy);
+        const response = await requestUpstream(
+          ctx,
+          ctx.upstreamProxy || this.options.upstreamProxy,
+          transportOptions(this.options)
+        );
         ctx.statusCode = response.statusCode;
         ctx.resHeaders = response.headers;
         ctx.resBody = response.body;
@@ -212,6 +314,7 @@ export class ForwardProxy implements ProxyHandle {
       );
     } catch (err) {
       ctx.error = (err as Error).message;
+      this.options.onLog?.(`jproxy upstream error: ${ctx.error}`);
       ctx.statusCode = 502;
       ctx.resHeaders = { 'content-type': 'text/plain; charset=utf-8' };
       ctx.resBody = Buffer.from(`jproxy upstream error: ${ctx.error}`);
@@ -222,12 +325,71 @@ export class ForwardProxy implements ProxyHandle {
     }
   }
 
+  /** h2c 显式监听与 MITM ALPN=h2 共用：与 HTTP/1 完全相同的规则/抓包流水线 */
+  private async handleH2Request(req: Http2ServerRequest, res: Http2ServerResponse, isHttps: boolean): Promise<void> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const rawHeaders: Record<string, string | string[] | undefined> = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (!key.startsWith(':')) rawHeaders[key] = value;
+    }
+    const ctx = createRequestContext({
+      method: req.method || 'GET',
+      url: this.buildH2Url(req, isHttps),
+      httpVersion: '2.0',
+      reqHeaders: rawHeaders,
+      isHttps,
+      remoteIp: req.socket.remoteAddress,
+      clientPort: req.socket.remotePort
+    });
+    ctx.reqBody = Buffer.concat(chunks);
+
+    try {
+      await this.engine.applyRequest(ctx);
+      if (ctx.shortCircuit) {
+        ctx.statusCode = ctx.shortCircuit.statusCode;
+        ctx.resHeaders = ctx.shortCircuit.headers;
+        ctx.resBody = ctx.shortCircuit.body;
+      } else {
+        const response = await requestUpstream(
+          ctx,
+          ctx.upstreamProxy || this.options.upstreamProxy,
+          transportOptions(this.options)
+        );
+        ctx.statusCode = response.statusCode;
+        ctx.resHeaders = response.headers;
+        ctx.resBody = response.body;
+        await this.engine.applyResponse(ctx);
+      }
+      writeH2ClientResponse(res, ctx.statusCode, ctx.resHeaders, ctx.resBody || Buffer.alloc(0), ctx.method);
+    } catch (err) {
+      ctx.error = (err as Error).message;
+      ctx.statusCode = 502;
+      this.options.onLog?.(`h2 upstream error: ${ctx.error}`);
+      ctx.resHeaders = { 'content-type': 'text/plain; charset=utf-8' };
+      ctx.resBody = Buffer.from(`jproxy upstream error: ${ctx.error}`);
+      writeH2ClientResponse(res, 502, ctx.resHeaders, ctx.resBody, ctx.method);
+    } finally {
+      finishContext(ctx);
+      this.options.onCapture?.(ctx);
+    }
+  }
+
+  private buildH2Url(req: Http2ServerRequest, isHttps: boolean): string {
+    const path = String(req.headers[':path'] || '/');
+    if (/^https?:\/\//i.test(path)) return path;
+    const authority = String(req.headers[':authority'] || req.headers.host || 'localhost');
+    const scheme = String(req.headers[':scheme'] || (isHttps ? 'https' : 'http'));
+    return `${scheme}://${authority}${path.startsWith('/') ? path : `/${path}`}`;
+  }
+
   private async handleConnect(req: IncomingMessage, clientSocket: Socket, head: Buffer): Promise<void> {
     const target = req.url || '';
     const { host, port } = splitHostPort(target);
+    const authority = authorityFor(host, port);
     const ctx = createRequestContext({
       method: 'CONNECT',
-      url: `https://${target}/`,
+      url: `https://${authority}/`,
       reqHeaders: req.headers,
       isHttps: true,
       remoteIp: clientSocket.remoteAddress,
@@ -243,26 +405,37 @@ export class ForwardProxy implements ProxyHandle {
     clientSocket.on('error', () => undefined);
     try {
       if (!this.certManager || !this.tlsServer) {
-        const upstreamSocket = upstream
-          ? await connectViaProxy(upstream, host, port)
-          : await new Promise<Socket>((resolve, reject) => {
-              const socket = net.connect(port, host);
-              socket.once('error', reject);
-              socket.once('connect', () => {
-                socket.off('error', reject);
-                resolve(socket);
-              });
-            });
+        const upstreamSocket = await connectUpstream(
+          `https://${authority}/`,
+          upstream,
+          ctx,
+          transportOptions(this.options)
+        );
         clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
         if (head.length) upstreamSocket.write(head);
         tunnel(clientSocket, upstreamSocket);
       } else {
         clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
         if (head.length) clientSocket.unshift(head);
+        // MITM 握手空闲超时；挂在原始 socket 上，TLS secureConnection 事件要握手成功才触发
+        const responseTimeout = transportOptions(this.options).responseTimeout ?? 30_000;
+        if (responseTimeout > 0 && Number.isFinite(responseTimeout)) {
+          let timer = setTimeout(() => {
+            if (!clientSocket.destroyed) clientSocket.destroy();
+          }, responseTimeout);
+          clientSocket.on('data', () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+              if (!clientSocket.destroyed) clientSocket.destroy();
+            }, responseTimeout);
+          });
+          clientSocket.on('close', () => clearTimeout(timer));
+        }
         this.tlsServer.emit('connection', clientSocket);
       }
     } catch (err) {
       ctx.error = (err as Error).message;
+      this.options.onLog?.(`CONNECT ${authority} failed: ${ctx.error}`);
       if (!clientSocket.destroyed) clientSocket.end(`HTTP/1.1 502 Bad Gateway\r\n\r\n${ctx.error}`);
     } finally {
       finishContext(ctx);
@@ -281,8 +454,19 @@ export class ForwardProxy implements ProxyHandle {
       clientPort: clientSocket.remotePort
     });
     clientSocket.on('error', () => undefined);
+    let tunnelled = false;
+    let captured = false;
+    // 隧道建立后要等连接关闭再抓包，才能把 ctx.meta.wsFrames 中的帧一并交给 onCapture
+    const captureOnce = () => {
+      if (captured) return;
+      captured = true;
+      finishContext(ctx);
+      this.options.onCapture?.(ctx);
+    };
     try {
       await this.engine.applyRequest(ctx);
+      // 规则/插件可通过 ctx.meta.wsRewrite 提供文本改写钩子；帧记录写入 ctx.meta.wsFrames
+      const tap = new WebSocketFrameTap(ctx, { skipHttpResponse: true, onLog: this.options.onLog });
       if (ctx.shortCircuit) {
         const headers = Object.entries(ctx.shortCircuit.headers)
           .map(([key, value]) => `${key}: ${value}`)
@@ -291,13 +475,20 @@ export class ForwardProxy implements ProxyHandle {
           `HTTP/1.1 ${ctx.shortCircuit.statusCode} Short Circuit\r\n${headers}\r\n\r\n`
         );
         clientSocket.end();
+        captureOnce();
         return;
       }
 
       const targetUrl = ctx.upstreamUrl || ctx.url;
       const target = new URL(targetUrl);
       target.protocol = isHttps || target.protocol === 'wss:' ? 'wss:' : 'ws:';
-      const socket = await connectUpstream(target.toString(), ctx.upstreamProxy || this.options.upstreamProxy, ctx);
+      const timeouts = transportOptions(this.options);
+      const socket = await connectUpstream(
+        target.toString(),
+        ctx.upstreamProxy || this.options.upstreamProxy,
+        ctx,
+        timeouts
+      );
       const host = ctx.reqHeaders.host || target.host;
       const headers = { ...ctx.reqHeaders, host };
       const lines = [
@@ -307,14 +498,31 @@ export class ForwardProxy implements ProxyHandle {
         ''
       ];
       socket.write(lines.join('\r\n'));
-      if (head.length) socket.write(head);
-      tunnel(socket, clientSocket);
+      if (head.length) socket.write(tap.consume('in', head));
+      // 等待升级响应的握手阶段设空闲超时，收到首字节后不再限制隧道寿命
+      const responseTimeout = timeouts.responseTimeout ?? 30_000;
+      if (responseTimeout > 0 && Number.isFinite(responseTimeout)) {
+        const timer = setTimeout(() => {
+          if (!socket.destroyed) socket.destroy();
+        }, responseTimeout);
+        socket.once('data', () => clearTimeout(timer));
+        socket.once('close', () => clearTimeout(timer));
+      }
+      tunnel(socket, clientSocket, tap);
+      tunnelled = true;
+      if (socket.destroyed || clientSocket.destroyed) {
+        captureOnce();
+      } else {
+        socket.once('close', captureOnce);
+        clientSocket.once('close', captureOnce);
+      }
     } catch (err) {
       ctx.error = (err as Error).message;
+      this.options.onLog?.(`WebSocket upgrade failed: ${ctx.error}`);
       if (!clientSocket.destroyed) clientSocket.end(`HTTP/1.1 502 Bad Gateway\r\n\r\n${ctx.error}`);
+      captureOnce();
     } finally {
-      finishContext(ctx);
-      this.options.onCapture?.(ctx);
+      if (!tunnelled) captureOnce();
     }
   }
 
@@ -324,6 +532,9 @@ export class ForwardProxy implements ProxyHandle {
     await Promise.all([
       new Promise<void>((resolve) => this.httpServer.close(() => resolve())),
       new Promise<void>((resolve) => this.mitmServer.close(() => resolve())),
+      this.h2cServer?.listening
+        ? new Promise<void>((resolve) => this.h2cServer!.close(() => resolve()))
+        : Promise.resolve(),
       this.tlsServer
         ? new Promise<void>((resolve) => this.tlsServer!.close(() => resolve()))
         : Promise.resolve()

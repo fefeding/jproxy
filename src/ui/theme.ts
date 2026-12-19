@@ -25,6 +25,8 @@ function readStoredMode(): ColorMode {
 }
 
 let currentMode: ColorMode = readStoredMode();
+/** 宿主（VS Code 及派生编码工具）提供的明暗偏好；auto 模式下优先于系统偏好 */
+let hostResolved: ResolvedMode | undefined;
 
 /** 读取系统深浅色偏好 */
 export function systemPrefersDark(): boolean {
@@ -38,18 +40,33 @@ export function systemPrefersDark(): boolean {
   return false;
 }
 
-/** 实际生效的模式：auto 时解析系统偏好 */
+/** 实际生效的模式：auto 时优先用宿主主题，其次解析系统偏好 */
 export function getResolvedMode(): ResolvedMode {
-  return currentMode === 'auto' ? (systemPrefersDark() ? 'dark' : 'light') : currentMode;
+  if (currentMode !== 'auto') return currentMode;
+  return hostResolved ?? (systemPrefersDark() ? 'dark' : 'light');
 }
 
-/** 把解析后的主题写到 documentElement：CSS 用 :root[data-theme='light'] 覆盖深色令牌 */
+/**
+ * 由宿主（编码工具）注入明暗偏好，使 auto 模式跟随编辑器主题。
+ * 传 undefined 表示宿主未提供，回退到系统偏好；手动 light/dark 不受影响。
+ */
+export function setHostTheme(mode: ResolvedMode | undefined): void {
+  if (hostResolved === mode) return;
+  hostResolved = mode;
+  if (currentMode === 'auto') {
+    applyTheme();
+    for (const listener of listeners) listener();
+  }
+}
+
+/** 把解析后的主题写到 documentElement：CSS 用 data-theme 覆盖令牌、data-theme-mode 区分跟随来源 */
 export function applyTheme(): void {
   try {
     if (typeof document === 'undefined') return;
     const root = document.documentElement;
     const resolved = getResolvedMode();
     root.setAttribute('data-theme', resolved);
+    root.setAttribute('data-theme-mode', currentMode);
     root.style.colorScheme = resolved;
   } catch {
     /* ignore */
@@ -85,9 +102,10 @@ export function subscribeTheme(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** 首屏防闪烁脚本：在 bundle 执行前写属性，auto 时用 matchMedia 解析系统偏好 */
-export function themeBootstrapScript(): string {
-  return `(function(){try{var m=localStorage.getItem('${THEME_STORAGE_KEY}');if(m!=='light'&&m!=='dark'&&m!=='auto')m='${DEFAULT_MODE}';var dark=m==='dark'||(m==='auto'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);var r=document.documentElement;r.setAttribute('data-theme',dark?'dark':'light');r.style.colorScheme=dark?'dark':'light';}catch(e){document.documentElement.setAttribute('data-theme','light');}})();`;
+/** 首屏防闪烁脚本：在 bundle 执行前写属性，auto 时优先用宿主主题、否则 matchMedia */
+export function themeBootstrapScript(hostMode?: ResolvedMode): string {
+  const host = hostMode ? `var h='${hostMode}';` : 'var h=null;';
+  return `(function(){try{var r=document.documentElement;${host}var m=localStorage.getItem('${THEME_STORAGE_KEY}');if(m!=='light'&&m!=='dark'&&m!=='auto')m='${DEFAULT_MODE}';var dark=m==='dark'||(m==='auto'&&(h?h==='dark':(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)));r.setAttribute('data-theme',dark?'dark':'light');r.setAttribute('data-theme-mode',m);r.style.colorScheme=dark?'dark':'light';}catch(e){var r=document.documentElement;r.setAttribute('data-theme','light');r.setAttribute('data-theme-mode','auto');}})();`;
 }
 
 /** 跨标签页同步：storage 事件 */
@@ -128,5 +146,6 @@ export function watchSystemTheme(): () => void {
 /** 供测试使用：仅重置内存状态，不写 localStorage */
 export function resetThemeForTest(mode: ColorMode = DEFAULT_MODE): void {
   currentMode = mode;
+  hostResolved = undefined;
   applyTheme();
 }
