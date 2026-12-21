@@ -70,7 +70,7 @@ const zhCN = {
     saveHint: '保存：',
     tabIssues: '问题',
     tabOps: '操作符',
-    tabValues: 'Values',
+    tabValues: '值块',
     tabSimple: '简单配置',
     tabAdvanced: '高级配置',
     simpleHint: '用表单快速配置常用规则；切换到高级配置可编辑完整文本。任意一边的修改都会同步到同一份规则。',
