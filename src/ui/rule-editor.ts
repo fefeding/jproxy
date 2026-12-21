@@ -59,6 +59,11 @@ export function createRuleEditor(container: HTMLElement, options: RuleEditorOpti
 
   const gutter = document.createElement('div');
   gutter.className = 're-gutter';
+  // 行号内容放在独立子层：滚动时只移动子层，gutter 自身的裁剪边界保持固定，
+  // 否则底部若干行的行号会被随元素一起上移的 overflow:hidden 边界裁掉。
+  const gutterInner = document.createElement('div');
+  gutterInner.className = 're-gutter-inner';
+  gutter.appendChild(gutterInner);
 
   const scroller = document.createElement('div');
   scroller.className = 're-scroller';
@@ -128,13 +133,13 @@ export function createRuleEditor(container: HTMLElement, options: RuleEditorOpti
       );
     }
     highlight.innerHTML = html.join('');
-    gutter.innerHTML = gutterHtml.join('');
+    gutterInner.innerHTML = gutterHtml.join('');
     syncScroll();
   }
 
   function syncScroll(): void {
     highlight.style.transform = `translate(${-textarea.scrollLeft}px, ${-textarea.scrollTop}px)`;
-    gutter.style.transform = `translateY(${-textarea.scrollTop}px)`;
+    gutterInner.style.transform = `translateY(${-textarea.scrollTop}px)`;
   }
 
   let validateTimer: ReturnType<typeof setTimeout> | undefined;

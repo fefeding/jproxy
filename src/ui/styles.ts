@@ -6,7 +6,8 @@
 
 export const editorStyles = String.raw`
 .rule-editor{position:relative;display:flex;height:100%;min-height:320px;border:1px solid var(--jp-border);border-radius:8px;background:var(--jp-editor-bg);overflow:hidden;font:13px/22px var(--jp-mono)}
-.re-gutter{flex:none;width:52px;padding:10px 0;background:var(--jp-gutter-bg);border-right:1px solid var(--jp-border);color:var(--jp-muted);text-align:right;user-select:none;overflow:hidden;position:relative;z-index:2}
+.re-gutter{flex:none;width:52px;background:var(--jp-gutter-bg);border-right:1px solid var(--jp-border);color:var(--jp-muted);text-align:right;user-select:none;overflow:hidden;position:relative;z-index:2}
+.re-gutter-inner{padding:10px 0;will-change:transform}
 .re-gutter .re-line{padding:0 10px 0 6px;height:22px;white-space:nowrap;font-size:11.5px;line-height:22px;position:relative}
 .re-gutter .re-dot{display:inline-block;width:6px;height:6px;border-radius:50%;margin-left:4px;vertical-align:middle}
 .re-gutter .re-dot.error{background:var(--jp-danger)}.re-gutter .re-dot.warning{background:var(--jp-warning)}
@@ -66,7 +67,7 @@ a{color:var(--jp-accent)}
 .sidebar a .ico{width:18px;text-align:center;opacity:.85}
 .sidebar .section{margin:14px 12px 4px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--jp-muted)}
 .sidebar .foot{margin-top:auto;padding:10px 12px;font-size:11.5px;color:var(--jp-muted);line-height:1.6}
-.sidebar .foot code{font-family:var(--jp-mono);color:var(--jp-fg)}
+.sidebar .foot code{display:block;margin-top:2px;font-family:var(--jp-mono);color:var(--jp-fg);font-size:11px;overflow-wrap:anywhere;word-break:break-all}
 .main{overflow:auto;display:flex;flex-direction:column}
 .view{display:none;flex:1;min-height:0;flex-direction:column}
 .view.active{display:flex}
