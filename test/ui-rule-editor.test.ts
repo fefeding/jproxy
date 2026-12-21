@@ -92,4 +92,16 @@ describe('规则界面样式', () => {
     expect(editorStyles).toMatch(/\.re-gutter-inner\{[^}]*will-change:transform/);
     expect(editorStyles).not.toMatch(/\.re-gutter\{[^}]*padding:10px 0/);
   });
+
+  it('窄视口折叠判断与 CSS 断点一致，且媒体查询用 !important 压过内联列宽', async () => {
+    const { shouldCollapseSplitter, SPLITTER_COLLAPSE_VIEWPORT } = await import('../src/ui/console-app');
+    const { consoleStyles } = await import('../src/ui/styles');
+    expect(shouldCollapseSplitter(SPLITTER_COLLAPSE_VIEWPORT, 1200)).toBe(true);
+    expect(shouldCollapseSplitter(SPLITTER_COLLAPSE_VIEWPORT + 1, 1200)).toBe(false);
+    expect(shouldCollapseSplitter(1400, 699)).toBe(true);
+    expect(shouldCollapseSplitter(1400, 900)).toBe(false);
+    expect(consoleStyles).toContain(`@media (max-width:${SPLITTER_COLLAPSE_VIEWPORT}px)`);
+    expect(consoleStyles).toMatch(/\.rules-layout\{grid-template-columns:1fr!important\}/);
+    expect(consoleStyles).toMatch(/\.captures-layout\{grid-template-columns:1fr!important\}/);
+  });
 });

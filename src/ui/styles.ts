@@ -256,7 +256,7 @@ select.field.rule-filter{min-width:150px;font-size:12.5px}
 .toast.show{opacity:1;transform:none}
 .toast.error{border-color:var(--jp-danger)}
 .toast.ok{border-color:var(--jp-success)}
-@media (max-width:1100px){.app{grid-template-columns:64px 1fr}.sidebar a span.label,.sidebar .section,.sidebar .foot{display:none}.sidebar a{justify-content:center}.rules-layout{grid-template-columns:1fr}.rules-side{display:none}.captures-layout{grid-template-columns:1fr}.splitter{display:none}}
+@media (max-width:1100px){.app{grid-template-columns:64px 1fr}.sidebar a span.label,.sidebar .section,.sidebar .foot{display:none}.sidebar a{justify-content:center}.rules-layout{grid-template-columns:1fr!important}.rules-side{display:none}.captures-layout{grid-template-columns:1fr!important}.splitter{display:none}}
 .app.compact{grid-template-columns:1fr;grid-template-rows:52px 1fr}
 .app.compact .topbar{grid-column:1;grid-row:1;gap:8px;padding:0 10px}
 .app.compact .brand small{display:none}

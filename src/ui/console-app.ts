@@ -30,6 +30,20 @@ export interface OperatorRef {
   phase: string;
 }
 
+/**
+ * 分栏断点必须与 styles.ts 的 `@media (max-width:1100px)` 一致：
+ * 该媒体查询隐藏 `.rules-side` / `.splitter` 并把布局强制为单列。
+ * 若 JS 仍按容器宽度写内联 `grid-template-columns`，被隐藏的两列会继续占位，
+ * 在 webview 里表现为内容只占左侧一部分、右侧一大片空白。
+ */
+export const SPLITTER_COLLAPSE_VIEWPORT = 1100;
+export const SPLITTER_MIN_LAYOUT_WIDTH = 700;
+
+/** 窄视口或窄容器下分栏应折叠为单列，不写内联列宽。 */
+export function shouldCollapseSplitter(viewportWidth: number, layoutWidth: number): boolean {
+  return viewportWidth <= SPLITTER_COLLAPSE_VIEWPORT || layoutWidth < SPLITTER_MIN_LAYOUT_WIDTH;
+}
+
 /** 按当前界面语言取操作符说明 / 语法 / 校验消息 */
 function localized(value: string, english: string | undefined): string {
   return getLocale() === 'en-US' ? english || value : value;
@@ -206,7 +220,8 @@ function createSplitter(
 
   function apply(): void {
     const rect = layout.getBoundingClientRect();
-    if (rect.width < 700) {
+    const viewportWidth = typeof window === 'undefined' ? 0 : window.innerWidth;
+    if (shouldCollapseSplitter(viewportWidth, rect.width)) {
       layout.style.gridTemplateColumns = '';
       return;
     }
