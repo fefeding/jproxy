@@ -289,13 +289,17 @@ describe('getVersion 在 CJS bundle 中可加载', () => {
     });
     const code = result.outputFiles![0].text;
     const module = { exports: {} as { getVersion?: () => string } };
+    // Point the fake bundle location at the real repo's dist/ so the module resolves
+    // dist/../package.json (the library version) exactly like the shipped bundle does;
+    // a synthetic path would only exercise the FALLBACK_VERSION branch.
+    const fakeDistDir = new URL('../dist', import.meta.url).pathname;
     expect(() =>
       vm.runInNewContext(code, {
         module,
         exports: module.exports,
         require: requireFromTest,
-        __filename: '/repo/dist/jproxy.cjs',
-        __dirname: '/repo/dist',
+        __filename: `${fakeDistDir}jproxy.cjs`,
+        __dirname: fakeDistDir,
         process,
         console,
         Buffer,
