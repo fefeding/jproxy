@@ -265,8 +265,8 @@ export function createSimpleRuleEditor(
   let preamble = '';
   let valueBlocks = '';
   let raw = '';
-  /** 折叠状态属于视图，不参与规则文本序列化；重新解析后按内容签名恢复 */
-  const collapsedRows = new WeakSet<SimpleRuleRow>();
+  /** 展开状态属于视图，不参与规则文本序列化；默认全部收起，重新解析后仅恢复此前展开过的行 */
+  const expandedRows = new WeakSet<SimpleRuleRow>();
 
   function emit(): void {
     raw = serializeSimpleRules(rows, preamble, valueBlocks);
@@ -346,12 +346,12 @@ export function createSimpleRuleEditor(
   }
 
   function renderRow(row: SimpleRuleRow, index: number): HTMLElement {
-    const collapsed = collapsedRows.has(row);
-    const card = el('div', collapsed ? 'simple-row collapsed' : 'simple-row');
+    const expanded = expandedRows.has(row);
+    const card = el('div', expanded ? 'simple-row' : 'simple-row collapsed');
     const head = el('div', 'simple-row-head');
     const toggleCollapse = () => {
-      if (collapsedRows.has(row)) collapsedRows.delete(row);
-      else collapsedRows.add(row);
+      if (expandedRows.has(row)) expandedRows.delete(row);
+      else expandedRows.add(row);
       render();
     };
     head.addEventListener('click', toggleCollapse);
@@ -375,11 +375,11 @@ export function createSimpleRuleEditor(
       render();
       emit();
     });
-    const toggle = el('button', 'simple-toggle', collapsed ? '▸' : '▾') as HTMLButtonElement;
+    const toggle = el('button', 'simple-toggle', expanded ? '▾' : '▸') as HTMLButtonElement;
     toggle.type = 'button';
-    toggle.title = t(collapsed ? 'rules.simpleExpand' : 'rules.simpleCollapse');
+    toggle.title = t(expanded ? 'rules.simpleCollapse' : 'rules.simpleExpand');
     toggle.setAttribute('aria-label', toggle.title);
-    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.setAttribute('aria-expanded', String(expanded));
     toggle.addEventListener('click', (event) => {
       event.stopPropagation();
       toggleCollapse();
@@ -414,7 +414,9 @@ export function createSimpleRuleEditor(
 
     const add = el('button', 'btn sm', `+ ${t('rules.simpleAdd')}`);
     add.addEventListener('click', () => {
-      rows.push(emptyRow());
+      const row = emptyRow();
+      expandedRows.add(row); // 新增规则默认展开，便于直接填写
+      rows.push(row);
       render();
       emit();
     });
@@ -436,10 +438,10 @@ export function createSimpleRuleEditor(
 
   function setValue(next: string): void {
     if (next === raw) return;
-    const previousCollapsed = new Set(rows.filter((row) => collapsedRows.has(row)).map(rowSignature));
+    const previousExpanded = new Set(rows.filter((row) => expandedRows.has(row)).map(rowSignature));
     const parsed = parseSimpleRules(next);
     rows = parsed.rows.map((row) => {
-      if (previousCollapsed.has(rowSignature(row))) collapsedRows.add(row);
+      if (previousExpanded.has(rowSignature(row))) expandedRows.add(row);
       return row;
     });
     preamble = parsed.preamble;
