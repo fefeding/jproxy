@@ -28,10 +28,13 @@ import {
   removeStopControl,
   requestInstanceStop,
   resolveInstance,
+  resolveRulesPaths,
+  initializeRules,
+  migrateLegacyRules,
   saveRules as saveRulesFile,
   watchRulesFile
 } from '@jproxy/core';
-import type { CaptureSummary, InstanceInfo, RuleValidation } from '@jproxy/core';
+import type { CaptureSummary, InstanceInfo, RuleValidation, RulesPaths } from '@jproxy/core';
 import type { RuleOption } from '@jproxy/core/ui/console-app';
 import { getLocale, setLocale, t } from '@jproxy/core/ui/i18n';
 import { themeBootstrapScript } from '@jproxy/core/ui/theme';
@@ -60,6 +63,8 @@ let lastCaptureCount = 0;
 let captureSeq = 0;
 let sharedFailures = 0;
 let sharedRulesFile = '';
+/** 由 core 统一解析出的本地规则路径（config.json 为准）；真正运行前由 initializeRulePaths 填充。 */
+let localRulePaths: Required<RulesPaths> | undefined;
 // 复用模式下从远端 /api/status 同步来的真实状态，避免 rules/rulesFile 显示为 0 / 本地路径。
 let remoteStatus: Record<string, unknown> | undefined;
 
@@ -87,16 +92,42 @@ function hostThemeMode(): ResolvedMode {
 function rulesFile(): string {
   // 复用已有实例时，以实例实际使用的规则文件为准（可能是 CLI 的 ~/.jproxy 或另一工作区）。
   if (sharedRulesFile) return sharedRulesFile;
-  const configured = vscode.workspace.getConfiguration('jproxy').get<string>('rulesFile');
-  if (configured) return configured;
-  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  return folder
-    ? path.join(folder, '.jproxy', 'rules.txt')
-    : path.join(os.homedir(), '.jproxy', 'rules.txt');
+  return localRulePaths?.rulesFile || path.join(os.homedir(), '.jproxy', 'rules.txt');
 }
 
 function valuesFile(): string {
-  return path.join(path.dirname(rulesFile()), 'values.json');
+  // 复用实例时 values 必须跟随该实例实际使用的规则文件目录，而不是本地 config.json 的路径。
+  if (sharedRulesFile) return path.join(path.dirname(sharedRulesFile), 'values.json');
+  return localRulePaths?.valuesFile || path.join(path.dirname(rulesFile()), 'values.json');
+}
+
+/**
+ * 统一规则路径来源：显式配置（jproxy.rulesFile）> config.json > 默认 ~/.jproxy。
+ * 不再按工作区隐式推导规则文件，避免同一用户在不同工作区/不同工具间看到"规则被重置"。
+ * 旧工作区规则会由 migrateLegacyWorkspaceRules 迁移到统一路径，只读加载绝不写回。
+ */
+async function initializeRulePaths(): Promise<void> {
+  const configured = vscode.workspace.getConfiguration('jproxy').get<string>('rulesFile');
+  const explicit = configured ? { rulesFile: configured } : {};
+  localRulePaths = await resolveRulesPaths(explicit);
+}
+
+/** 把旧版工作区默认路径的用户规则迁移到统一路径；仅在统一路径为空/默认模板时生效。 */
+async function migrateLegacyWorkspaceRules(): Promise<void> {
+  if (!localRulePaths) return;
+  const configured = vscode.workspace.getConfiguration('jproxy').get<string>('rulesFile');
+  if (configured) return; // 用户显式指定路径时尊重选择，不做自动迁移
+  const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!folder) return;
+  const legacyDir = path.join(folder, '.jproxy');
+  const migrated = await migrateLegacyRules(localRulePaths, [
+    { rulesFile: path.join(legacyDir, 'rules.txt'), valuesFile: path.join(legacyDir, 'values.json') }
+  ]);
+  if (migrated) {
+    void vscode.window.showInformationMessage(
+      t('vscode.rulesMigrated', { from: migrated.rulesFile, to: localRulePaths.rulesFile })
+    );
+  }
 }
 
 function proxyPort(): number {
@@ -500,6 +531,8 @@ async function closeLocalProxy(): Promise<void> {
 
 async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
   if (isRunning()) return;
+  // 用户可能在 activate 的路径初始化完成前就点击启动，这里再确保一次。
+  if (!localRulePaths) await initializeRulePaths();
   const port = proxyPort();
   try {
     const resolution = await resolveInstance(port);
@@ -968,12 +1001,19 @@ export function activate(context: vscode.ExtensionContext): void {
   const tree = vscode.window.createTreeView('jproxy.captures', { treeDataProvider: treeProvider });
   context.subscriptions.push(tree);
 
-  setupRulesWatcher();
+  // 路径必须先于 watcher / 面板 / 实例探测初始化，否则会短暂监听旧的工作区默认路径。
+  void (async () => {
+    await initializeRulePaths();
+    await migrateLegacyWorkspaceRules();
+    setupRulesWatcher();
+    void detectExistingInstance();
+  })();
   unwatchControl = watchRulesFile(controlPath(), () => void handleStopControl());
-  void detectExistingInstance();
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration('jproxy.rulesFile')) setupRulesWatcher();
+      if (event.affectsConfiguration('jproxy.rulesFile')) {
+        void initializeRulePaths().then(() => setupRulesWatcher());
+      }
       if (event.affectsConfiguration('jproxy.proxyPort')) void detectExistingInstance();
       syncStatusBar(statusBar);
     }),
@@ -992,8 +1032,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }],
     ['jproxy.showDashboard', (nav) => showDashboard(context, nav as NavigateRequest | undefined)],
     ['jproxy.openRules', async () => {
+      if (!localRulePaths) await initializeRulePaths();
       const file = rulesFile();
-      await atomicWriteFile(file, await readRules());
+      // 只创建空文件，不写入默认模板：模板仅是内存兜底，写盘会制造"假规则"并可能覆盖迁移目标。
+      await initializeRules({ rulesFile: file, valuesFile: valuesFile() });
       const document = await vscode.workspace.openTextDocument(file);
       await vscode.window.showTextDocument(document);
     }],

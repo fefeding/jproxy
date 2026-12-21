@@ -4,8 +4,21 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { atomicWriteFile, readPid, saveRules, watchRulesFile, writePid } from '../src/core/config';
+import {
+  atomicWriteFile,
+  configPath,
+  initializeRules,
+  isDefaultRules,
+  loadRules,
+  migrateLegacyRules,
+  readPid,
+  resolveRulesPaths,
+  saveRules,
+  watchRulesFile,
+  writePid
+} from '../src/core/config';
 import { PRODUCT_NAME } from '../src/core/constants';
+import { defaultRulesComment } from '../src/rules/reference';
 import {
   acquireInstance,
   describeInstanceResolution,
@@ -122,6 +135,90 @@ describe('统一实例锁与原子写入', () => {
     await fsp.mkdir(valuesFile); // 让 values 写入失败
     await expect(saveRules('changed', { a: 'b' }, { rulesFile, valuesFile })).rejects.toThrow();
     expect(await fsp.readFile(rulesFile, 'utf8')).toBe('original');
+  });
+
+  it('loadRules 只读：规则文件缺失时返回内存默认模板但绝不写盘', async () => {
+    const dir = path.join(temp, '.jproxy');
+    const paths = { rulesFile: path.join(dir, 'rules.txt'), valuesFile: path.join(dir, 'values.json') };
+    const stored = await loadRules(paths);
+    expect(isDefaultRules(stored.raw)).toBe(true);
+    // 关键：读取后不应创建任何文件（更新后重置的根因）
+    await expect(fsp.access(paths.rulesFile)).rejects.toThrow();
+    await expect(fsp.access(paths.valuesFile)).rejects.toThrow();
+  });
+
+  it('loadRules 不覆盖已有 values：规则文件缺失时保留值块', async () => {
+    const dir = path.join(temp, '.jproxy');
+    const paths = { rulesFile: path.join(dir, 'rules.txt'), valuesFile: path.join(dir, 'values.json') };
+    await fsp.writeFile(paths.valuesFile, '{"token":"keep-me"}');
+    const stored = await loadRules(paths);
+    expect(stored.values).toEqual({ token: 'keep-me' });
+    expect(await fsp.readFile(paths.valuesFile, 'utf8')).toBe('{"token":"keep-me"}');
+  });
+
+  it('resolveRulesPaths 以 config.json 为统一来源', async () => {
+    // os.homedir() 在 Node 24/Windows 下运行时不跟随 HOME 变更，这里用真实 configPath 做备份/恢复。
+    const configFile = configPath();
+    const original = await fsp.readFile(configFile, 'utf8').catch(() => undefined);
+    const rulesFile = path.join(temp, 'custom-rules.txt');
+    const valuesFile = path.join(temp, 'custom-values.json');
+    try {
+      await fsp.writeFile(configFile, JSON.stringify({ rulesFile, valuesFile }));
+      expect(await resolveRulesPaths()).toEqual({ rulesFile, valuesFile });
+    } finally {
+      if (original === undefined) await fsp.unlink(configFile).catch(() => undefined);
+      else await fsp.writeFile(configFile, original);
+    }
+    // 显式路径优先
+    const explicit = { rulesFile: path.join(temp, 'explicit.txt') };
+    expect((await resolveRulesPaths(explicit)).rulesFile).toBe(explicit.rulesFile);
+  });
+
+  it('initializeRules 只创建缺失文件，已有内容保持不变', async () => {
+    const dir = path.join(temp, '.jproxy');
+    const paths = { rulesFile: path.join(dir, 'rules.txt'), valuesFile: path.join(dir, 'values.json') };
+    const result = await initializeRules(paths);
+    expect(result.created).toBe(true);
+    expect(await fsp.readFile(paths.rulesFile, 'utf8')).toBe('');
+    expect(await fsp.readFile(paths.valuesFile, 'utf8')).toBe('{}');
+    // 再次初始化且不覆盖用户已写入的内容
+    await fsp.writeFile(paths.rulesFile, 'user rules');
+    const second = await initializeRules(paths);
+    expect(second.created).toBe(false);
+    expect(await fsp.readFile(paths.rulesFile, 'utf8')).toBe('user rules');
+  });
+
+  it('migrateLegacyRules 仅在目标为空/默认模板时迁移旧规则', async () => {
+    const dir = path.join(temp, '.jproxy');
+    const target = { rulesFile: path.join(dir, 'rules.txt'), valuesFile: path.join(dir, 'values.json') };
+    const legacy = {
+      rulesFile: path.join(temp, 'legacy-rules.txt'),
+      valuesFile: path.join(temp, 'legacy-values.json')
+    };
+    await fsp.writeFile(legacy.rulesFile, 'legacy.example.com  statusCode://418');
+    await fsp.writeFile(legacy.valuesFile, '{"token":"migrated"}');
+
+    const migrated = await migrateLegacyRules(target, [legacy]);
+    expect(migrated?.rulesFile).toBe(legacy.rulesFile);
+    expect(await fsp.readFile(target.rulesFile, 'utf8')).toBe('legacy.example.com  statusCode://418');
+    expect(JSON.parse(await fsp.readFile(target.valuesFile, 'utf8'))).toEqual({ token: 'migrated' });
+    // 旧文件保留，避免误删
+    await expect(fsp.access(legacy.rulesFile)).resolves.toBeUndefined();
+
+    // 目标已有真实规则时不再迁移，不被旧文件覆盖
+    await fsp.writeFile(legacy.rulesFile, 'another.example.com  statusCode://200');
+    const skipped = await migrateLegacyRules(target, [legacy]);
+    expect(skipped).toBeUndefined();
+    expect(await fsp.readFile(target.rulesFile, 'utf8')).toBe('legacy.example.com  statusCode://418');
+  });
+
+  it('migrateLegacyRules 忽略默认模板与同路径，不制造假迁移', async () => {
+    const dir = path.join(temp, '.jproxy');
+    const target = { rulesFile: path.join(dir, 'rules.txt'), valuesFile: path.join(dir, 'values.json') };
+    const legacy = { rulesFile: path.join(temp, 'legacy-rules.txt') };
+    await fsp.writeFile(legacy.rulesFile, defaultRulesComment('zh-CN'));
+    expect(await migrateLegacyRules(target, [legacy])).toBeUndefined();
+    expect(await migrateLegacyRules(target, [{ rulesFile: target.rulesFile }])).toBeUndefined();
   });
 });
 

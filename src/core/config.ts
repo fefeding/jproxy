@@ -32,6 +32,16 @@ export interface StoredRules {
   values: Record<string, string>;
 }
 
+export interface RulesPaths {
+  rulesFile?: string;
+  valuesFile?: string;
+}
+
+/** 旧路径规则迁移的候选项（来自旧版 VS Code 的工作区默认路径等） */
+export interface LegacyRulesCandidate extends RulesPaths {
+  rulesFile: string;
+}
+
 export function configDir(): string {
   return path.join(os.homedir(), '.jproxy');
 }
@@ -65,32 +75,113 @@ export async function loadConfig(): Promise<JProxyConfig> {
   }
 }
 
+/**
+ * 统一解析规则文件的真实路径：显式指定 > config.json 中的配置 > 默认 ~/.jproxy 路径。
+ * CLI 与 VS Code 扩展必须共用此函数，避免同一个用户在不同端读写不同的规则文件。
+ */
+export async function resolveRulesPaths(explicit: RulesPaths = {}): Promise<Required<RulesPaths>> {
+  const config = await loadConfig();
+  return {
+    rulesFile: explicit.rulesFile || config.rulesFile,
+    valuesFile: explicit.valuesFile || config.valuesFile
+  };
+}
+
+/** 规则内容是否只是未修改的默认模板（空文件也视为模板，可被迁移覆盖） */
+export function isDefaultRules(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    trimmed === '' ||
+    trimmed === defaultRulesComment('zh-CN').trim() ||
+    trimmed === defaultRulesComment('en-US').trim()
+  );
+}
+
+/**
+ * 首次初始化规则文件：仅当目标文件不存在时创建空规则与空 values，绝不覆盖已有内容。
+ * 与 loadRules 的"只读"语义分离——读取失败不再触发任何写入。
+ */
+export async function initializeRules(paths: Required<RulesPaths>): Promise<{ created: boolean }> {
+  let created = false;
+  try {
+    await fsp.access(paths.rulesFile);
+  } catch {
+    await atomicWriteFile(paths.rulesFile, '');
+    created = true;
+  }
+  try {
+    await fsp.access(paths.valuesFile);
+  } catch {
+    await atomicWriteFile(paths.valuesFile, '{}');
+  }
+  return { created };
+}
+
+/**
+ * 把旧路径（如旧版 VS Code 的工作区 .jproxy/rules.txt）的用户规则迁移到当前规则文件。
+ * 仅当目标文件为空/仍是默认模板、且旧文件包含真实规则时才迁移，绝不覆盖用户已有规则。
+ * 迁移成功后保留旧文件，由调用方提示用户，避免误删数据。
+ */
+export async function migrateLegacyRules(
+  target: Required<RulesPaths>,
+  candidates: LegacyRulesCandidate[]
+): Promise<LegacyRulesCandidate | undefined> {
+  let targetRaw = '';
+  try {
+    targetRaw = await fsp.readFile(target.rulesFile, 'utf8');
+  } catch {
+    // 目标不存在，允许迁移
+  }
+  if (!isDefaultRules(targetRaw)) return undefined;
+
+  for (const candidate of candidates) {
+    if (path.resolve(candidate.rulesFile) === path.resolve(target.rulesFile)) continue;
+    let legacyRaw = '';
+    try {
+      legacyRaw = await fsp.readFile(candidate.rulesFile, 'utf8');
+    } catch {
+      continue;
+    }
+    if (isDefaultRules(legacyRaw)) continue;
+
+    let values: Record<string, string> = {};
+    const legacyValuesFile = candidate.valuesFile || path.join(path.dirname(candidate.rulesFile), 'values.json');
+    try {
+      values = JSON.parse(await fsp.readFile(legacyValuesFile, 'utf8')) as Record<string, string>;
+    } catch {
+      values = {};
+    }
+    await saveRules(legacyRaw, values, target);
+    return candidate;
+  }
+  return undefined;
+}
+
 export async function saveConfig(config: JProxyConfig): Promise<void> {
   await fsp.mkdir(configDir(), { recursive: true });
   await fsp.writeFile(configPath(), JSON.stringify(config, null, 2), 'utf8');
 }
 
-export async function loadRules(): Promise<StoredRules> {
-  const config = await loadConfig();
+/**
+ * 只读加载规则：文件不存在时仅在内存返回默认模板，绝不写回磁盘。
+ * 写回会让"路径变化/文件被移动"被误判为规则丢失，直接覆盖用户数据（更新后重置的根因）。
+ * 需要真正创建文件时，调用方显式调用 initializeRules。
+ */
+export async function loadRules(paths?: Required<RulesPaths>): Promise<StoredRules> {
+  const resolved = paths || (await resolveRulesPaths());
   let raw = '';
   try {
-    raw = await fsp.readFile(config.rulesFile, 'utf8');
+    raw = await fsp.readFile(resolved.rulesFile, 'utf8');
   } catch {
     raw = defaultRulesComment(localeFromEnvironment());
-    await saveRules(raw, {});
   }
   let values: Record<string, string> = {};
   try {
-    values = JSON.parse(await fsp.readFile(config.valuesFile, 'utf8')) as Record<string, string>;
+    values = JSON.parse(await fsp.readFile(resolved.valuesFile, 'utf8')) as Record<string, string>;
   } catch {
     values = {};
   }
   return { raw, values };
-}
-
-export interface RulesPaths {
-  rulesFile?: string;
-  valuesFile?: string;
 }
 
 /** 先写同目录临时文件再 rename，避免并发读时看到半截内容；失败时清理临时文件 */

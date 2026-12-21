@@ -13,7 +13,11 @@ export {
   pidPath,
   loadConfig,
   saveConfig,
+  resolveRulesPaths,
   loadRules,
+  initializeRules,
+  migrateLegacyRules,
+  isDefaultRules,
   saveRules,
   atomicWriteFile,
   watchRulesFile,
@@ -22,7 +26,7 @@ export {
   removePid,
   isProcessAlive
 } from './core/config';
-export type { JProxyConfig, StoredRules, RulesPaths } from './core/config';
+export type { JProxyConfig, StoredRules, RulesPaths, LegacyRulesCandidate } from './core/config';
 export {
   instancePath,
   controlPath,

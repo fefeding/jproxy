@@ -18,6 +18,8 @@ import {
   isProcessAlive,
   loadConfig,
   loadRules,
+  initializeRules,
+  resolveRulesPaths,
   pidPath,
   readPid,
   removePid,
@@ -510,7 +512,10 @@ async function start(flags: CliFlags): Promise<void> {
       `${PRODUCT_NAME} note: proxy and console share one port; --manage-port ${flags.managePort} is ignored`
     );
   }
-  const stored = await loadRules();
+  // 首次启动创建空规则文件与 values，但不写默认模板；已有文件一律只读保留。
+  const paths = await resolveRulesPaths({ rulesFile: config.rulesFile, valuesFile: config.valuesFile });
+  await initializeRules(paths);
+  const stored = await loadRules(paths);
   const captures = new CaptureStore();
   let capturePort = config.port;
   const recordCapture = (ctx: RequestContext): void => {
@@ -530,14 +535,14 @@ async function start(flags: CliFlags): Promise<void> {
     host: '127.0.0.1',
     engine: proxy.engine,
     captures,
-    onRulesChanged: (raw, values) => saveRules(raw, values),
+    onRulesChanged: (raw, values) => saveRules(raw, values, paths),
     getStatus: (): Record<string, unknown> => ({
       port: proxy.listeningPort,
       managePort: manageServer.listeningPort,
       sharedPort: true,
       h2Port: proxy.h2ListeningPort,
       pid: process.pid,
-      rulesFile: config.rulesFile,
+      rulesFile: paths.rulesFile,
       ...localInstanceIdentity('cli', { app: `${PRODUCT_NAME} CLI (${os.hostname()})` })
     }),
     actions: {
@@ -588,7 +593,7 @@ async function start(flags: CliFlags): Promise<void> {
     pid: process.pid,
     port: sharedPort,
     startedAt: Date.now(),
-    rulesFile: config.rulesFile,
+    rulesFile: paths.rulesFile,
     ...localInstanceIdentity('cli', { app: `${PRODUCT_NAME} CLI (${os.hostname()})` })
   });
   if (instance.pid !== process.pid) {
@@ -596,8 +601,8 @@ async function start(flags: CliFlags): Promise<void> {
     throw new Error(describeInstanceResolution({ kind: 'self', info: instance, status: { open: true, jproxy: true } }));
   }
   await writePid(process.pid);
-  const unwatchRules = watchRulesFile([config.rulesFile, config.valuesFile], () => {
-    void loadRules()
+  const unwatchRules = watchRulesFile([paths.rulesFile, paths.valuesFile], () => {
+    void loadRules(paths)
       .then((stored) => proxy.engine.setRules(stored.raw, stored.values))
       .catch((err) => log(`规则文件重新加载失败：${(err as Error).message}`));
   });
