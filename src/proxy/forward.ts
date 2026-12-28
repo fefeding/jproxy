@@ -94,6 +94,7 @@ export class ForwardProxy implements ProxyHandle {
   private mitmH2Server?: http2.Http2Server;
   private tlsServer?: tls.Server;
   private certManager?: CertificateManager;
+  private mitmEnabled: boolean;
   private initialized = false;
   private port = 0;
   private h2Port = 0;
@@ -102,6 +103,7 @@ export class ForwardProxy implements ProxyHandle {
 
   constructor(options: ForwardProxyOptions) {
     this.options = options;
+    this.mitmEnabled = options.mitm !== false;
     this.releaseHttp2Pool = acquireHttp2Pool();
     this.engine = new RuleEngine({ raw: options.rules, values: options.values, onLog: options.onLog });
     applyPlugins(this.engine);
@@ -151,43 +153,58 @@ export class ForwardProxy implements ProxyHandle {
     });
   }
 
-  /** 初始化 CA / TLS 资源；共享 listener 模式下只调用此方法，不创建额外监听。失败时允许重试。 */
-  async init(): Promise<this> {
-    if (this.initialized) return this;
-    if (this.options.mitm !== false) {
-      this.certManager = await CertificateManager.create(this.options.caDir || defaultCADir());
-      const defaultCert = this.certManager.sign('localhost');
-      this.mitmH2Server = http2.createServer((req, res) => void this.handleH2Request(req, res, true));
-      this.mitmH2Server.on('sessionError', (err) => this.options.onLog?.(`MITM h2 session error: ${err.message}`));
-      this.tlsServer = tls.createServer(
-        {
-          key: defaultCert.key,
-          cert: defaultCert.cert,
-          ALPNProtocols: ['h2', 'http/1.1'],
-          SNICallback: (servername, callback) => {
-            try {
-              callback(null, this.certManager!.sign(servername || 'localhost').secureContext);
-            } catch (err) {
-              callback(err as Error);
-            }
-          }
-        },
-        (socket) => {
-          this.sockets.add(socket);
-          socket.on('close', () => this.sockets.delete(socket));
-          socket.on('error', () => undefined);
-          // ALPN h2 交给 http2 server；http/1.1 与 WebSocket 升级仍走原 MITM 解析器
-          if ((socket as tls.TLSSocket).alpnProtocol === 'h2') {
-            this.mitmH2Server!.emit('connection', socket);
-          } else {
-            this.mitmServer.emit('connection', socket);
+  /** 按需初始化 CA / TLS 资源；供 init() 与运行时开启 MITM 共用，失败时允许重试。 */
+  private async initMitm(): Promise<void> {
+    if (this.tlsServer) return;
+    this.certManager = await CertificateManager.create(this.options.caDir || defaultCADir());
+    const defaultCert = this.certManager.sign('localhost');
+    this.mitmH2Server = http2.createServer((req, res) => void this.handleH2Request(req, res, true));
+    this.mitmH2Server.on('sessionError', (err) => this.options.onLog?.(`MITM h2 session error: ${err.message}`));
+    this.tlsServer = tls.createServer(
+      {
+        key: defaultCert.key,
+        cert: defaultCert.cert,
+        ALPNProtocols: ['h2', 'http/1.1'],
+        SNICallback: (servername, callback) => {
+          try {
+            callback(null, this.certManager!.sign(servername || 'localhost').secureContext);
+          } catch (err) {
+            callback(err as Error);
           }
         }
-      );
-      this.tlsServer.on('tlsClientError', () => undefined);
-    }
+      },
+      (socket) => {
+        this.sockets.add(socket);
+        socket.on('close', () => this.sockets.delete(socket));
+        socket.on('error', () => undefined);
+        // ALPN h2 交给 http2 server；http/1.1 与 WebSocket 升级仍走原 MITM 解析器
+        if ((socket as tls.TLSSocket).alpnProtocol === 'h2') {
+          this.mitmH2Server!.emit('connection', socket);
+        } else {
+          this.mitmServer.emit('connection', socket);
+        }
+      }
+    );
+    this.tlsServer.on('tlsClientError', () => undefined);
+  }
+
+  /** 初始化基础资源；共享 listener 模式下只调用此方法，不创建额外监听。 */
+  async init(): Promise<this> {
+    if (this.initialized) return this;
+    if (this.mitmEnabled) await this.initMitm();
     this.initialized = true;
     return this;
+  }
+
+  /** 当前是否对 CONNECT 进行 TLS 解密 */
+  get isMitmEnabled(): boolean {
+    return this.mitmEnabled;
+  }
+
+  /** 运行时切换 HTTPS MITM；开启时按需初始化 CA / TLS 资源，失败不改变状态 */
+  async setMitm(enabled: boolean): Promise<void> {
+    if (enabled) await this.initMitm();
+    this.mitmEnabled = enabled;
   }
 
   async listen(): Promise<this> {
@@ -418,7 +435,7 @@ export class ForwardProxy implements ProxyHandle {
 
     clientSocket.on('error', () => undefined);
     try {
-      if (!this.certManager || !this.tlsServer) {
+      if (!this.mitmEnabled || !this.certManager || !this.tlsServer) {
         const upstreamSocket = await connectUpstream(
           `https://${authority}/`,
           upstream,

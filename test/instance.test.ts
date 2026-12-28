@@ -286,6 +286,56 @@ describe('端口占用探测与归属识别', () => {
     expect(result.kind).toBe('self');
     if (result.kind === 'self') expect(result.info.owner).toBe('cli');
   });
+
+  it('实例锁已过期但 /api/status 仍存活时识别为 self 并修复锁', async () => {
+    const port = await listen((req, res) => {
+      if (req.url === '/api/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          product: PRODUCT_NAME,
+          captures: 0,
+          pid: process.pid,
+          port,
+          owner: 'cli',
+          app: 'jproxy CLI (devbox)',
+          host: 'devbox',
+          rulesFile: path.join(temp, 'rules.txt')
+        }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await writeInstance({ pid: 2147483640, port, owner: 'cli', startedAt: 1 });
+    const result = await resolveInstance(port);
+    expect(result.kind).toBe('self');
+    if (result.kind === 'self') {
+      expect(result.info.pid).toBe(process.pid);
+      expect(result.info.app).toBe('jproxy CLI (devbox)');
+      expect(result.info.rulesFile).toBe(path.join(temp, 'rules.txt'));
+      expect(describeInstanceResolution(result)).toContain(String(process.pid));
+      expect(describeInstanceResolution(result)).not.toContain('不一致');
+    }
+    expect(await readInstance()).toMatchObject({ pid: process.pid, port, owner: 'cli', startedAt: 0 });
+  });
+
+  it('旧版 status 无自报身份且锁已过期时不误报端口不一致', async () => {
+    const port = await listen((req, res) => {
+      if (req.url === '/api/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ product: PRODUCT_NAME, captures: 0 }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await writeInstance({ pid: 2147483640, port, owner: 'cli', startedAt: 1 });
+    const result = await resolveInstance(port);
+    expect(result.kind).toBe('foreign-jproxy');
+    const text = describeInstanceResolution(result);
+    expect(text).toContain('2147483640');
+    expect(text).not.toContain('与请求端口');
+  });
 });
 
 describe('规则文件监听', () => {

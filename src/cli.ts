@@ -6,6 +6,7 @@
 
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -62,6 +63,7 @@ interface CliFlags {
   host?: string;
   mitm?: boolean;
   daemon?: boolean;
+  open?: boolean;
   caDir?: string;
 }
 
@@ -99,7 +101,7 @@ export function isManageRequest(req: IncomingMessage, managePort?: number): bool
   return !!managePort && isManagementAuthority(req.headers.host, managePort);
 }
 
-function denyManagement(req: IncomingMessage, res: ServerResponse): void {
+export function denyManagement(req: IncomingMessage, res: ServerResponse): void {
   // 排空未读请求体并关闭连接，避免 keep-alive 连接上残留字节被当成下一个请求
   req.resume();
   const body = Buffer.from('jProxy management is loopback-only\n');
@@ -150,6 +152,9 @@ export function parseFlags(args: string[]): CliFlags {
         break;
       case 'daemon':
         flags.daemon = true;
+        break;
+      case 'open':
+        flags.open = true;
         break;
       default:
         break;
@@ -481,7 +486,52 @@ function assertRulesValid(raw: string, values: Record<string, string> = {}): voi
   }
 }
 
+/** 在默认浏览器打开控制台页面；无桌面环境时静默忽略（URL 已打印）。 */
+function openConsolePage(url: string): void {
+  const command = process.platform === 'win32' ? 'cmd' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
+  try {
+    const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+    child.once('error', () => undefined);
+    child.unref();
+  } catch {
+    /* 无桌面环境时忽略 */
+  }
+}
+
+/** 附着已有实例时保持进程存活，便于 npm run dev 的 watch 模式继续监听文件变更。 */
+function waitForStopSignal(): Promise<void> {
+  return new Promise((resolve) => {
+    // Windows 下无 TTY 时仅注册 SIGINT 监听器不足以让事件循环保活，额外加一个轻量定时器。
+    const timer = setInterval(() => undefined, 1000);
+    const done = () => {
+      clearInterval(timer);
+      process.off('SIGINT', done);
+      process.off('SIGTERM', done);
+      resolve();
+    };
+    process.once('SIGINT', done);
+    process.once('SIGTERM', done);
+  });
+}
+
 async function start(flags: CliFlags): Promise<void> {
+  const config = withOverrides(await loadConfig(), flags);
+  const resolution = await resolveInstance(config.port);
+  // 已有 jProxy 实例（如 VS Code 扩展启动）时直接复用其控制台与抓包，不再报错退出
+  if (resolution.kind === 'self') {
+    const url = `http://127.0.0.1:${resolution.info.port}/`;
+    console.log(`${PRODUCT_NAME} already running: ${describeInstanceResolution(resolution)}`);
+    console.log(`${PRODUCT_NAME} console: ${url}`);
+    if (flags.open) openConsolePage(url);
+    if (!flags.daemon) {
+      console.log(`${PRODUCT_NAME} attached (Ctrl+C to exit; the running instance is untouched)`);
+      await waitForStopSignal();
+    }
+    return;
+  }
+  if (resolution.kind !== 'free') throw new Error(describeInstanceResolution(resolution));
+
   if (flags.daemon) {
     if (!process.argv[1]) throw new Error('cannot locate CLI entry for daemon mode');
     const child = spawn(process.execPath, [process.argv[1], ...daemonArgs(flags)], {
@@ -501,12 +551,9 @@ async function start(flags: CliFlags): Promise<void> {
       );
     }
     console.log(`${PRODUCT_NAME} started in background, pid=${pid}`);
+    if (flags.open) openConsolePage(`http://127.0.0.1:${config.port}/`);
     return;
   }
-
-  const config = withOverrides(await loadConfig(), flags);
-  const resolution = await resolveInstance(config.port);
-  if (resolution.kind !== 'free') throw new Error(describeInstanceResolution(resolution));
   if (flags.managePort !== undefined && flags.managePort !== config.port) {
     console.log(
       `${PRODUCT_NAME} note: proxy and console share one port; --manage-port ${flags.managePort} is ignored`
@@ -524,6 +571,7 @@ async function start(flags: CliFlags): Promise<void> {
     captures.push(ctx);
   };
   const log = (message: string) => console.log(`[${PRODUCT_NAME}] ${message}`);
+  const manageToken = crypto.randomBytes(16).toString('hex');
 
   const proxy = new ForwardProxy(
     buildForwardProxyOptions(config, flags, stored.raw, stored.values, recordCapture, log)
@@ -533,6 +581,9 @@ async function start(flags: CliFlags): Promise<void> {
   const manageServer: ManageServer = new ManageServer({
     port: config.port,
     host: '127.0.0.1',
+    caDir: flags.caDir || defaultCADir(),
+    requireToken: true,
+    manageToken,
     engine: proxy.engine,
     captures,
     onRulesChanged: (raw, values) => saveRules(raw, values, paths),
@@ -548,7 +599,11 @@ async function start(flags: CliFlags): Promise<void> {
     actions: {
       setSystemProxy: async (address) => {
         await systemProxy(address || '0', true);
-      }
+      },
+      setMitm: async (enabled) => {
+        await proxy.setMitm(enabled);
+      },
+      getMitm: () => proxy.isMitmEnabled
     }
   });
 
@@ -594,6 +649,7 @@ async function start(flags: CliFlags): Promise<void> {
     port: sharedPort,
     startedAt: Date.now(),
     rulesFile: paths.rulesFile,
+    manageToken,
     ...localInstanceIdentity('cli', { app: `${PRODUCT_NAME} CLI (${os.hostname()})` })
   });
   if (instance.pid !== process.pid) {
@@ -608,6 +664,7 @@ async function start(flags: CliFlags): Promise<void> {
   });
   console.log(`${PRODUCT_NAME} listening on ${flags.host || '0.0.0.0'}:${proxy.listeningPort} (proxy + console)`);
   console.log(`${PRODUCT_NAME} console: http://127.0.0.1:${proxy.listeningPort}/`);
+  if (flags.open) openConsolePage(`http://127.0.0.1:${proxy.listeningPort}/`);
   if (proxy.h2ListeningPort) {
     console.log(`${PRODUCT_NAME} h2c listener: ${flags.host || '0.0.0.0'}:${proxy.h2ListeningPort} (HTTP/2 prior knowledge)`);
   }
@@ -893,8 +950,9 @@ function help(): void {
 
 Usage:
   jproxy --version | -v             打印版本
-  jproxy start [--port 9981] [--socks-port 1080] [--h2-port 9090] [--no-mitm] [--daemon]
+  jproxy start [--port 9981] [--socks-port 1080] [--h2-port 9090] [--no-mitm] [--daemon] [--open]
     # 代理与控制台共用 --port；--manage-port 仅兼容旧配置，已忽略
+    # 已有实例（如 VS Code 扩展启动）时直接附着其控制台与抓包；--open 打开浏览器页面
     # --h2-port 开启独立 h2c 明文监听（0 由系统分配）；未指定则不监听
   jproxy stop
   jproxy restart

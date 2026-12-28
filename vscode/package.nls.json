@@ -13,5 +13,5 @@
   "command.openRules": "jProxy: Open Rules File",
   "command.installCa": "jProxy: Show CA Install Instructions",
   "viewContainer.title": "jProxy",
-  "view.captures": "jProxy"
+  "view.dashboard": "jProxy"
 }

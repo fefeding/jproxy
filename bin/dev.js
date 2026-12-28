@@ -25,6 +25,7 @@ let building = false;
 let pending = false;
 let stopping = false;
 let restarting = false;
+let firstStart = true;
 const watchers = [];
 
 function build() {
@@ -63,7 +64,10 @@ async function stopChild() {
 }
 
 function startChild() {
-  child = spawn(process.execPath, [cliEntry, 'start', ...cliArgs], { cwd: root, stdio: 'inherit' });
+  // 首次启动自动打开控制台页面（附着已有实例时同样生效）；后续热重启不重复开新标签
+  const openFlag = firstStart && !cliArgs.includes('--open') ? ['--open'] : [];
+  firstStart = false;
+  child = spawn(process.execPath, [cliEntry, 'start', ...openFlag, ...cliArgs], { cwd: root, stdio: 'inherit' });
   const started = child;
   started.once('exit', (code, signal) => {
     if (child !== started) return;

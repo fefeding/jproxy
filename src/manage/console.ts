@@ -12,7 +12,32 @@ import { consoleStyles, editorStyles } from '../ui/styles';
 import { themeBootstrapScript } from '../ui/theme';
 import { localeBootstrapScript } from '../ui/i18n';
 
+/** 与控制台左上角品牌图标一致的 SVG favicon */
+export const FAVICON_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+  '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">' +
+  '<stop offset="0" stop-color="#3b82f6"/><stop offset="1" stop-color="#8b5cf6"/>' +
+  '</linearGradient></defs>' +
+  '<rect width="32" height="32" rx="8" fill="url(#g)"/>' +
+  '<text x="16" y="22.5" text-anchor="middle" font-family="Arial,sans-serif" font-size="18" font-weight="800" fill="#fff">J</text>' +
+  '</svg>';
+
+const FAVICON_URL = `data:image/svg+xml,${encodeURIComponent(FAVICON_SVG)}`;
+
+/** VS Code 扩展打包时由 esbuild 注入 dist/console.js，避免 CJS 下 import.meta 为空导致找不到 bundle */
+declare const __JPROXY_CONSOLE_BUNDLE__: string | undefined;
+
 let cachedBundle: string | undefined;
+
+function injectedBundle(): string | undefined {
+  try {
+    return typeof __JPROXY_CONSOLE_BUNDLE__ === 'string' && __JPROXY_CONSOLE_BUNDLE__
+      ? __JPROXY_CONSOLE_BUNDLE__
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function locateBundle(): string | undefined {
   const here = import.meta.url ? path.dirname(fileURLToPath(import.meta.url)) : process.cwd();
@@ -21,7 +46,8 @@ function locateBundle(): string | undefined {
     path.resolve(here, 'console.js'),
     path.resolve(here, '../console.js'),
     path.resolve(here, '../../dist/console.js'),
-    path.resolve(process.cwd(), 'dist/console.js')
+    path.resolve(process.cwd(), 'dist/console.js'),
+    path.resolve(process.cwd(), '../dist/console.js')
   ];
   for (const candidate of candidates) {
     try {
@@ -33,22 +59,28 @@ function locateBundle(): string | undefined {
   return undefined;
 }
 
+function escapeInline(source: string): string {
+  // 内联进 <script> 时必须防止 </script> 提前闭合
+  return source.replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
+}
+
 function loadBundle(): string {
   if (cachedBundle !== undefined) return cachedBundle;
+  const injected = injectedBundle();
+  if (injected) {
+    cachedBundle = escapeInline(injected);
+    return cachedBundle;
+  }
   const file = locateBundle();
   if (!file) {
     cachedBundle = '';
     return cachedBundle;
   }
-  let source = fs.readFileSync(file, 'utf8');
-  // 内联进 <script> 时必须防止 </script> 提前闭合
-  if (source.includes('</script')) source = source.replace(/<\/script/gi, '<\\/script');
-  source = source.replace(/<!--/g, '<\\!--');
-  cachedBundle = source;
+  cachedBundle = escapeInline(fs.readFileSync(file, 'utf8'));
   return cachedBundle;
 }
 
-export function consoleHtml(): string {
+export function consoleHtml(manageToken = ''): string {
   const bundle = loadBundle();
   const body = bundle
     ? `<div id="root"></div><script>${bundle}</script>`
@@ -63,6 +95,8 @@ export function consoleHtml(): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+${manageToken ? `<meta name="jproxy-token" content="${manageToken.replace(/[^A-Za-z0-9_-]/g, '')}">` : ''}
+<link rel="icon" type="image/svg+xml" href="${FAVICON_URL}">
 <title>jProxy</title>
 <script>${themeBootstrapScript()}</script>
 <script>${localeBootstrapScript()}</script>

@@ -45,8 +45,9 @@ export {
 } from './core/instance';
 export type { InstanceInfo, InstanceOwner, InstanceResolution, PortStatus, StopControl } from './core/instance';
 export { CaptureStore, captureToJson, captureToSummary, isManagementCapture } from './core/capture-store';
+export { decodeCaptureBody, decodeCaptureBodyAsync } from './core/capture-body';
 export type { CaptureJson, CaptureSummary } from './core/capture-store';
-export { toHar, toHarEntry } from './core/har';
+export { toHar, toHarEntry, toHarAsync } from './core/har';
 
 export {
   RuleEngine,
@@ -71,8 +72,8 @@ export type { RuleEngineOptions, RuleIssue, RuleValidation, OperatorReference } 
 
 export { registerPlugin, unregisterPlugin, getPlugins, getPlugin, applyPlugins } from './plugin';
 
-export { CertificateManager, ensureCA, defaultCADir } from './cert/ca';
-export type { CAPaths, LeafMaterial } from './cert/ca';
+export { CertificateManager, ensureCA, defaultCADir, caInstallCommand, installCaCert, isCaTrusted } from './cert/ca';
+export type { CAPaths, LeafMaterial, CaInstallResult } from './cert/ca';
 
 export * from './proxy';
 
@@ -80,3 +81,4 @@ export { ManageServer, dashboardHtml } from './manage/server';
 export type { ManageServerOptions } from './manage/server';
 
 export { runCLI } from './cli';
+export { isLoopbackAddress, isManageRequest, denyManagement } from './cli';

@@ -9,6 +9,9 @@ import { createSimpleRuleEditor } from './simple-rules';
 import { getLocale, t, toggleLocale, subscribeLocale, watchSystemLocale, hasExplicitLocale, LOCALE_LABELS } from './i18n';
 import { getMode, getResolvedMode, toggleMode, subscribeTheme, watchThemeChanges, watchSystemTheme } from './theme';
 import { filterCaptureItems } from './capture-filter';
+import { detectLanguage, escapeHtml, highlightCode } from './highlight';
+import type { CodeLanguage } from './highlight';
+import { formatCode } from './format';
 import {
   buildCsvExport,
   buildCurlExport,
@@ -113,6 +116,14 @@ export interface CaptureDetail {
   resHeaders: Record<string, string>;
   reqBody: string;
   resBody: string;
+  reqBase64?: string;
+  resBase64?: string;
+  reqBinary?: boolean;
+  resBinary?: boolean;
+  reqTruncated?: boolean;
+  resTruncated?: boolean;
+  reqEncoding?: string;
+  resEncoding?: string;
   reqBodySize: number;
   resBodySize: number;
   matchedRules: Array<{ id: string; line: number; raw: string; pattern: string; operators: string[]; valueRefs: string[] }>;
@@ -138,6 +149,23 @@ export interface ConsoleEvent {
   disconnected?: boolean;
 }
 
+export interface CaInfo {
+  cert: string;
+  path: string;
+  platform: string;
+  command: string;
+  trusted?: boolean;
+}
+
+export interface CaInstallResult {
+  ok: boolean;
+  message: string;
+  command?: string;
+  certPath?: string;
+  manual?: boolean;
+  trusted?: boolean;
+}
+
 /** 传输层：控制台用 fetch，VSCode webview 用消息桥实现同一接口 */
 export interface ConsoleTransport {
   getStatus(): Promise<Record<string, unknown>>;
@@ -153,7 +181,9 @@ export interface ConsoleTransport {
   clearCaptures(): Promise<void>;
   exportHar(query: string, rule?: string, ids?: string[]): Promise<Blob>;
   setSystemProxy?(address: string | null): Promise<void>;
-  installCa?(): Promise<void>;
+  getCaInfo?(): Promise<CaInfo>;
+  installCa?(): Promise<CaInstallResult | void>;
+  setMitm?(enabled: boolean): Promise<void>;
   /** 服务端抓包开关；不提供时暂停仅作用于当前界面刷新。 */
   setCapturePaused?(paused: boolean): Promise<void>;
   /** SSE 订阅；不支持的宿主（如 VSCode webview）继续用轮询。 */
@@ -298,8 +328,18 @@ function captureQuery(query: string, rule?: string, ids?: string[]): string {
 }
 
 export function createFetchTransport(): ConsoleTransport {
+  const manageToken = typeof document === 'undefined'
+    ? ''
+    : (document.querySelector('meta[name="jproxy-token"]') as HTMLMetaElement | null)?.content || '';
+  const withToken = (init?: RequestInit): RequestInit | undefined =>
+    manageToken
+      ? {
+          ...init,
+          headers: { ...(init?.headers as Record<string, string> | undefined), 'x-jproxy-token': manageToken }
+        }
+      : init;
   async function json<T>(url: string, init?: RequestInit): Promise<T> {
-    const response = await fetch(url, init);
+    const response = await fetch(url, withToken(init));
     const text = await response.text();
     let data: unknown = null;
     try {
@@ -317,7 +357,10 @@ export function createFetchTransport(): ConsoleTransport {
   }
   const jsonInit = (method: string, body?: unknown): RequestInit => ({
     method,
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      ...(manageToken ? { 'x-jproxy-token': manageToken } : {})
+    },
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   return {
@@ -330,10 +373,10 @@ export function createFetchTransport(): ConsoleTransport {
     getPlugins: () => json('/api/plugins'),
     getCaptures: (query, rule) => json(`/api/captures?${captureQuery(query, rule)}`),
     getCapture: (id) => json(`/api/captures/${id}`),
-    deleteCapture: async (id) => json(`/api/captures/${id}`, { method: 'DELETE' }),
-    clearCaptures: async () => json('/api/captures', { method: 'DELETE' }),
+    deleteCapture: async (id) => json(`/api/captures/${id}`, jsonInit('DELETE')),
+    clearCaptures: async () => json('/api/captures', jsonInit('DELETE')),
     exportHar: async (query, rule, ids) => {
-      const response = await fetch(`/api/export?${captureQuery(query, rule, ids)}`);
+      const response = await fetch(`/api/export?${captureQuery(query, rule, ids)}`, withToken());
       if (!response.ok) throw new Error(`export failed: ${response.status}`);
       return response.blob();
     },
@@ -343,9 +386,14 @@ export function createFetchTransport(): ConsoleTransport {
     setCapturePaused: async (paused) => {
       await json('/api/captures/pause', jsonInit('POST', { paused }));
     },
+    getCaInfo: () => json('/api/ca'),
+    installCa: () => json('/api/ca/install', jsonInit('POST', {})),
+    setMitm: async (enabled) => {
+      await json('/api/mitm', jsonInit('POST', { enabled }));
+    },
     subscribeEvents: (listener) => {
       if (typeof EventSource === 'undefined') return () => undefined;
-      const source = new EventSource('/api/events');
+      const source = new EventSource(`/api/events${manageToken ? `?token=${encodeURIComponent(manageToken)}` : ''}`);
       const onEvent = (event: Event): void => {
         try {
           listener(JSON.parse((event as MessageEvent<string>).data) as ConsoleEvent);
@@ -376,10 +424,6 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, t
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
   return node;
-}
-
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[char] || char);
 }
 
 function formatSize(bytes: number): string {
@@ -414,6 +458,66 @@ const CAPTURE_COLUMN_KEYS: CaptureColumnKey[] = [
 ];
 const DEFAULT_CAPTURE_COLUMNS: CaptureColumnKey[] = ['method', 'status', 'url', 'type', 'size', 'time'];
 const CAPTURE_COLUMNS_STORAGE = 'jproxy.captureColumns';
+const CAPTURE_COLUMN_WIDTHS_STORAGE = 'jproxy.captureColumnWidths';
+const CAPTURE_COLUMN_MIN_WIDTH = 44;
+const CAPTURE_COLUMN_MAX_WIDTH = 1600;
+const CAPTURE_COLUMN_DEFAULT_WIDTHS: Partial<Record<CaptureColumnKey, number>> = {
+  method: 72, status: 64, url: 420, host: 180, path: 260, target: 240,
+  targetHost: 160, targetIp: 120, targetPort: 90, clientIp: 120, clientPort: 90,
+  protocol: 76, httpVersion: 92, type: 90, size: 84, reqSize: 84,
+  time: 76, dns: 68, connect: 68, firstByte: 80, rules: 180, websocket: 76, start: 92
+};
+
+type CaptureColumnWidths = Partial<Record<CaptureColumnKey, number>>;
+
+function loadCaptureColumnWidths(): CaptureColumnWidths {
+  try {
+    const raw = storageGet(CAPTURE_COLUMN_WIDTHS_STORAGE);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: CaptureColumnWidths = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (
+        CAPTURE_COLUMN_KEYS.includes(key as CaptureColumnKey) &&
+        typeof value === 'number' &&
+        Number.isFinite(value) &&
+        value >= CAPTURE_COLUMN_MIN_WIDTH &&
+        value <= CAPTURE_COLUMN_MAX_WIDTH
+      ) {
+        result[key as CaptureColumnKey] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveCaptureColumnWidths(widths: CaptureColumnWidths): void {
+  storageSet(CAPTURE_COLUMN_WIDTHS_STORAGE, JSON.stringify(widths));
+}
+
+/** 按持久化宽度渲染列；容器有空余时把剩余空间补给 url（或最宽列），保证表格铺满视野 */
+function resolveCaptureColumnWidths(keys: CaptureColumnKey[], available: number): Map<CaptureColumnKey, number> {
+  const stored = loadCaptureColumnWidths();
+  const widths = new Map<CaptureColumnKey, number>();
+  let sum = 0;
+  for (const key of keys) {
+    const width = stored[key] ?? CAPTURE_COLUMN_DEFAULT_WIDTHS[key] ?? 110;
+    widths.set(key, width);
+    sum += width;
+  }
+  // 用户显式调整过全部可见列宽后不再自动补齐，避免拖动后弹回原宽度
+  const explicit = keys.every((key) => stored[key] !== undefined);
+  if (!explicit && sum < available && keys.length) {
+    const flex = keys.includes('url')
+      ? 'url'
+      : keys.reduce((best, key) => ((widths.get(key) || 0) > (widths.get(best) || 0) ? key : best), keys[0]);
+    widths.set(flex, (widths.get(flex) || 0) + (available - sum));
+  }
+  return widths;
+}
 
 function loadCaptureColumns(): CaptureColumnKey[] {
   try {
@@ -504,15 +608,6 @@ function columnText(key: CaptureColumnKey, item: CaptureSummary): string {
   }
 }
 
-function tryFormatJson(text: string): string | null {
-  if (!text) return null;
-  try {
-    return JSON.stringify(JSON.parse(text), null, 2);
-  } catch {
-    return null;
-  }
-}
-
 /** 把静态节点的 data-i18n / data-i18n-placeholder / data-i18n-title 更新为当前语言 */
 function applyI18n(scope: HTMLElement): void {
   scope.querySelectorAll<HTMLElement>('[data-i18n]').forEach((node) => {
@@ -575,7 +670,19 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   const caBtn = el('button', 'btn sm top-tool', t('topbar.installCa')) as HTMLButtonElement;
   caBtn.style.display = transport.installCa ? '' : 'none';
   caBtn.title = t('topbar.installCa');
-  caBtn.addEventListener('click', () => { if (transport.installCa) void transport.installCa(); });
+  caBtn.addEventListener('click', () => {
+    if (!transport.installCa) return;
+    void transport.installCa().then((result) => {
+      if (!result) return;
+      toast(result.message || t('detail.caResultOk'), result.ok ? 'ok' : 'error');
+      if (typeof result.trusted === 'boolean' && caInfoCache) {
+        caInfoCache = { ...caInfoCache, trusted: result.trusted };
+      } else if (typeof result.trusted === 'boolean') {
+        caInfoCache = undefined; // 下次打开详情时重新读取真实信任状态
+      }
+      if (selectedId && currentDetail?.method === 'CONNECT') renderDetail();
+    }).catch((err) => toast((err as Error).message, 'error'));
+  });
   const langBtn = el('button', 'btn sm top-tool') as HTMLButtonElement;
   langBtn.addEventListener('click', () => toggleLocale());
   const themeBtn = el('button', 'btn sm top-tool') as HTMLButtonElement;
@@ -713,7 +820,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     const bar = el('div', 'view-head compact-head');
     const h = el('h1', undefined, t(titleKey));
     h.setAttribute('data-i18n', titleKey);
-    bar.append(h, el('span', 'spacer'), ...controls);
+    bar.append(h, ...controls);
     return bar;
   }
 
@@ -739,9 +846,17 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     subscribeLocale(renderHowto);
   }
 
+  let mitmEnabled: boolean | undefined;
+  let caInfoCache: CaInfo | undefined;
+
   async function refreshStatus(): Promise<void> {
     try {
       const status = await transport.getStatus();
+      const nextMitm = typeof status.mitm === 'boolean' ? (status.mitm as boolean) : undefined;
+      if (nextMitm !== mitmEnabled) {
+        mitmEnabled = nextMitm;
+        if (selectedId && currentDetail?.method === 'CONNECT') renderDetail();
+      }
       const port = Number(status.port || 0);
       proxyPill.classList.toggle('on', port > 0);
       proxyPill.lastElementChild!.textContent = port > 0 ? t('topbar.proxyOn', { port }) : t('topbar.proxyOff');
@@ -1136,6 +1251,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     reset.addEventListener('click', () => {
       captureColumns = DEFAULT_CAPTURE_COLUMNS.slice();
       saveCaptureColumns(captureColumns);
+      storageSet(CAPTURE_COLUMN_WIDTHS_STORAGE, '');
       renderColumnsMenu();
       renderCaptureTable();
     });
@@ -1187,6 +1303,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     selectedId = undefined;
     currentDetail = undefined;
     detailTab = 'general';
+    detailBodyExpanded = false;
     renderDetail();
     void refreshCaptures();
   }
@@ -1212,17 +1329,15 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   capturesSplitter = createSplitter(capturesLayout, captureDetail, 'jproxy.capturesSplit', 0.54, 'left');
 
   const selectionBar = el('div', 'selection-bar');
-  const selectionLabel = el('span');
   const exportSelectedBtn = el('button', 'btn sm', t('captures.exportSelected')) as HTMLButtonElement;
   const clearSelectedBtn = el('button', 'btn sm', t('captures.clear')) as HTMLButtonElement;
-  selectionBar.append(selectionLabel, el('span', 'spacer'), exportSelectedBtn, clearSelectedBtn);
+  selectionBar.append(el('span', 'spacer'), exportSelectedBtn, clearSelectedBtn);
   selectionBar.style.display = 'none';
   capturesView.insertBefore(selectionBar, capturesLayout);
 
+  // 仅在多选（>=2 条）时展示批量导出/清空按钮，单击行不再出现“已选中 N 条请求”提示
   function updateSelectionBar(): void {
-    const count = selectedRows.size;
-    selectionBar.style.display = count ? 'flex' : 'none';
-    selectionLabel.textContent = t('captures.selectedCount', { n: count });
+    selectionBar.style.display = selectedRows.size > 1 ? 'flex' : 'none';
   }
   exportSelectedBtn.addEventListener('click', () => void downloadHar(Array.from(selectedRows)));
   clearSelectedBtn.addEventListener('click', () => {
@@ -1231,6 +1346,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   });
 
   let draggingRows = false;
+  let resizingColumn = false;
   let dragMoved = false;
   let dragModifiers = false;
   let dragAnchorId = '';
@@ -1261,6 +1377,8 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     clearCaptureSelection();
     await transport.clearCaptures();
     selectedId = undefined;
+    detailTab = 'general';
+    detailBodyExpanded = false;
     await refreshCaptures();
     renderDetail();
   };
@@ -1374,7 +1492,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   }
 
   function maybeRunPendingRefresh(): void {
-    if (!refreshPending || draggingRows || menuOpen || selectedRows.size) return;
+    if (!refreshPending || draggingRows || resizingColumn || menuOpen || selectedRows.size) return;
     refreshPending = false;
     void refreshCaptures();
   }
@@ -1392,6 +1510,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     selectedId = id;
     currentDetail = undefined;
     detailTab = 'general';
+    detailBodyExpanded = false;
     renderCaptureTable();
     renderDetail();
     void loadDetail(id);
@@ -1475,7 +1594,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   async function refreshCaptures(): Promise<void> {
     // 暂停只停止自动刷新（见下方轮询 / SSE 门控）；已有记录、筛选与导出仍须可用
     // 行选中/拖拽/右键菜单期间不重建表格，避免选中状态被刷新冲掉
-    if (draggingRows || menuOpen || selectedRows.size) {
+    if (draggingRows || resizingColumn || menuOpen || selectedRows.size) {
       refreshPending = true;
       return;
     }
@@ -1487,6 +1606,85 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     } catch {
       /* 控制台未连接时静默 */
     }
+  }
+
+  function startColumnResize(
+    event: PointerEvent,
+    key: CaptureColumnKey,
+    cols: Map<CaptureColumnKey, HTMLTableColElement>,
+    table: HTMLTableElement
+  ): void {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const col = cols.get(key);
+    if (!col) return;
+    const resizer = event.currentTarget as HTMLElement;
+    const startX = event.clientX;
+    const startWidth = col.getBoundingClientRect().width;
+    let lastWidth = startWidth;
+    resizingColumn = true;
+    resizer.classList.add('dragging');
+    const guide = el('div', 'col-resize-guide');
+    tableWrap.appendChild(guide);
+    const updateGuide = (): void => {
+      const wrapRect = tableWrap.getBoundingClientRect();
+      const colRect = col.getBoundingClientRect();
+      guide.style.left = `${Math.round(colRect.right - wrapRect.left + tableWrap.scrollLeft - 1)}px`;
+      guide.style.top = `${tableWrap.scrollTop}px`;
+      guide.style.height = `${tableWrap.clientHeight}px`;
+    };
+    updateGuide();
+    tableWrap.addEventListener('scroll', updateGuide, { passive: true });
+    const previousCursor = document.body.style.cursor;
+    const previousSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    document.body.classList.add('jp-col-resizing');
+
+    const onMove = (move: PointerEvent): void => {
+      lastWidth = Math.max(
+        CAPTURE_COLUMN_MIN_WIDTH,
+        Math.min(CAPTURE_COLUMN_MAX_WIDTH, startWidth + move.clientX - startX)
+      );
+      col.style.width = `${Math.round(lastWidth)}px`;
+      let total = 0;
+      for (const item of cols.values()) total += item.getBoundingClientRect().width;
+      table.style.width = `${Math.round(total)}px`;
+      updateGuide();
+    };
+    let finished = false;
+    const onUp = (): void => {
+      if (finished) return;
+      finished = true;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      resizer.removeEventListener('lostpointercapture', onUp);
+      tableWrap.removeEventListener('scroll', updateGuide);
+      guide.remove();
+      resizer.classList.remove('dragging');
+      document.body.style.cursor = previousCursor;
+      document.body.style.userSelect = previousSelect;
+      document.body.classList.remove('jp-col-resizing');
+      resizingColumn = false;
+      // 冻结当前所有可见列的宽度，避免重绘时 flex 列把拖窄的列弹回原尺寸
+      const widths: CaptureColumnWidths = { ...loadCaptureColumnWidths(), [key]: Math.round(lastWidth) };
+      for (const [colKey, colEl] of cols) {
+        widths[colKey] = colKey === key ? Math.round(lastWidth) : Math.round(colEl.getBoundingClientRect().width);
+      }
+      saveCaptureColumnWidths(widths);
+      renderCaptureTable();
+    };
+    try {
+      resizer.setPointerCapture(event.pointerId);
+    } catch {
+      /* 某些宿主不支持 pointer capture 时退回 window 监听 */
+    }
+    resizer.addEventListener('lostpointercapture', onUp);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
 
   function renderCaptureTable(): void {
@@ -1509,9 +1707,32 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       return;
     }
     const table = el('table');
+    table.style.tableLayout = 'fixed';
+    const colgroup = document.createElement('colgroup');
+    const cols = new Map<CaptureColumnKey, HTMLTableColElement>();
+    const widths = resolveCaptureColumnWidths(captureColumns, tableWrap.clientWidth);
+    let totalWidth = 0;
+    for (const key of captureColumns) {
+      const width = widths.get(key) || 110;
+      const col = document.createElement('col');
+      col.style.width = `${width}px`;
+      cols.set(key, col);
+      colgroup.appendChild(col);
+      totalWidth += width;
+    }
+    table.style.width = `${Math.round(totalWidth)}px`;
+    table.appendChild(colgroup);
     const thead = el('thead');
     const headRow = el('tr');
-    for (const key of captureColumns) headRow.appendChild(el('th', undefined, t(`columns.${key}`)));
+    for (const key of captureColumns) {
+      const th = el('th', undefined, t(`columns.${key}`));
+      const resizer = el('span', 'col-resizer');
+      resizer.title = t('common.resizeColumn');
+      resizer.setAttribute('data-i18n-title', 'common.resizeColumn');
+      resizer.addEventListener('pointerdown', (event) => startColumnResize(event as PointerEvent, key, cols, table));
+      th.appendChild(resizer);
+      headRow.appendChild(th);
+    }
     thead.appendChild(headRow);
     const tbody = el('tbody');
     for (const item of captures) {
@@ -1620,18 +1841,214 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     if (menuOpen) closeContextMenu();
   });
 
-  let detailTab: 'general' | 'request' | 'response' | 'rules' = 'general';
+  let detailTab: 'general' | 'preview' | 'request' | 'response' | 'rules' = 'general';
   let detailBodyMode: 'pretty' | 'raw' = 'pretty';
+  let detailBodyExpanded = false;
   let currentDetail: CaptureDetail | undefined;
+
+  const headerSectionOpen = new Map<string, boolean>();
+  let connectSettingsOpen: boolean | undefined;
+
+  function appendCodeBlock(
+    parent: HTMLElement,
+    text: string,
+    language: CodeLanguage,
+    highlight: boolean,
+    preformatted = false
+  ): void {
+    const formatted = preformatted ? text : formatCode(text, language);
+    // 末尾单个换行符不会产生额外行盒，行号需与之对齐
+    const lineCount = formatted.replace(/\n$/, '').split('\n').length;
+    const view = el('div', 'code-view');
+    const gutter = el('pre', 'code-gutter');
+    gutter.textContent = Array.from({ length: lineCount }, (_, index) => String(index + 1)).join('\n');
+    const content = el('pre', 'mono code-content');
+    content.innerHTML = highlight ? highlightCode(formatted, language) : escapeHtml(formatted);
+    content.addEventListener('scroll', () => {
+      gutter.scrollTop = content.scrollTop;
+    });
+    view.append(gutter, content);
+    parent.appendChild(view);
+  }
+
+  function appendHeaderSection(parent: HTMLElement, title: string, headers: Record<string, string>): void {
+    const section = el('details', 'detail-section');
+    section.open = headerSectionOpen.get(title) ?? true;
+    section.addEventListener('toggle', () => headerSectionOpen.set(title, section.open));
+    section.appendChild(el('summary', undefined, title));
+    const kv = el('div', 'kv');
+    for (const [key, value] of Object.entries(headers)) {
+      kv.append(el('span', 'k', key), el('span', 'v', value));
+    }
+    section.appendChild(kv);
+    parent.appendChild(section);
+  }
+
+  async function loadCaInfo(): Promise<CaInfo | undefined> {
+    if (caInfoCache) return caInfoCache;
+    if (!transport.getCaInfo) return undefined;
+    try {
+      caInfoCache = await transport.getCaInfo();
+      return caInfoCache;
+    } catch (err) {
+      toast((err as Error).message, 'error');
+      return undefined;
+    }
+  }
+
+  function appendConnectGuide(parent: HTMLElement, detail: CaptureDetail): void {
+    const card = el('div', 'connect-guide');
+    card.appendChild(el('div', 'connect-guide-title', t('detail.connectGuideTitle')));
+    card.appendChild(el('p', 'connect-guide-desc', t('detail.connectHint')));
+    const readyBox = el('div', 'connect-ready');
+    card.appendChild(readyBox);
+
+    const settings = el('details', 'connect-settings');
+    settings.appendChild(el('summary', undefined, t('detail.caSettings')));
+    const steps = el('div', 'connect-steps');
+    settings.appendChild(steps);
+
+    const step1 = el('div', 'connect-step');
+    const head1 = el('div', 'connect-step-head');
+    const mitmBadge = el('span', 'step-badge');
+    head1.append(el('span', 'step-num', '1'), el('span', 'step-label', t('detail.stepMitm')), mitmBadge);
+    step1.appendChild(head1);
+    let enableBtn: HTMLButtonElement | undefined;
+    if (transport.setMitm) {
+      enableBtn = el('button', 'btn sm primary', t('detail.enableMitm'));
+      enableBtn.addEventListener('click', () => {
+        enableBtn!.disabled = true;
+        void transport.setMitm!(true).then(async () => {
+          await refreshStatus();
+          toast(t('detail.mitmOn'), 'ok');
+          renderDetail();
+        }).catch((err) => toast((err as Error).message, 'error'))
+          .finally(() => { enableBtn!.disabled = false; });
+      });
+      step1.appendChild(enableBtn);
+    }
+    steps.appendChild(step1);
+
+    const step2 = el('div', 'connect-step');
+    const head2 = el('div', 'connect-step-head');
+    const caBadge = el('span', 'step-badge', '…');
+    head2.append(el('span', 'step-num', '2'), el('span', 'step-label', t('detail.stepCa')), caBadge);
+    step2.appendChild(head2);
+    const actions = el('div', 'connect-actions');
+    let installBtn: HTMLButtonElement | undefined;
+    if (transport.installCa) {
+      installBtn = el('button', 'btn sm primary', t('detail.installCa'));
+      installBtn.addEventListener('click', () => {
+        installBtn!.disabled = true;
+        void transport.installCa!().then((result) => {
+          const message = result?.message || t('detail.caResultOk');
+          toast(message, result?.ok === false ? 'error' : 'ok');
+          caInfoCache = undefined;
+          void loadCaInfo().then(syncGuide);
+          step2.querySelector('.connect-feedback')?.remove();
+          step2.appendChild(el('div', `connect-feedback ${result?.ok === false ? 'warn' : 'ok'}`, message));
+        }).catch((err) => toast((err as Error).message, 'error'))
+          .finally(() => { installBtn!.disabled = false; });
+      });
+      actions.appendChild(installBtn);
+    }
+    if (transport.getCaInfo) {
+      const downloadBtn = el('button', 'btn sm', t('detail.downloadCa'));
+      downloadBtn.addEventListener('click', () => {
+        void loadCaInfo().then((info) => {
+          if (!info) return;
+          const url = URL.createObjectURL(new Blob([info.cert], { type: 'application/x-pem-file' }));
+          const link = el('a') as HTMLAnchorElement;
+          link.href = url;
+          link.download = 'jproxy-ca.cert.pem';
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+      });
+      const copyBtn = el('button', 'btn sm', t('detail.copyCommand'));
+      copyBtn.addEventListener('click', () => {
+        void loadCaInfo().then((info) => {
+          if (!info) return;
+          navigator.clipboard?.writeText(info.command);
+          toast(t('common.copied'), 'ok');
+        });
+      });
+      actions.append(downloadBtn, copyBtn);
+      const code = el('pre', 'mono connect-command');
+      step2.appendChild(el('div', 'sub', t('detail.caManualNote')));
+      step2.appendChild(code);
+      settings.addEventListener('toggle', () => {
+        connectSettingsOpen = settings.open;
+        if (!settings.open) return;
+        void loadCaInfo().then((info) => {
+          if (!info) return;
+          code.textContent = info.command;
+          code.title = info.path;
+        });
+      });
+    }
+    step2.appendChild(actions);
+    steps.appendChild(step2);
+    card.appendChild(settings);
+
+    const retryHint = el('div', 'sub', t('detail.retryHint'));
+    card.appendChild(retryHint);
+    let host = '';
+    try {
+      host = new URL(detail.url).hostname;
+    } catch {
+      /* 忽略畸形 URL */
+    }
+    if (host) {
+      const filterBtn = el('button', 'btn sm', t('detail.viewHostCaptures', { host }));
+      filterBtn.addEventListener('click', () => {
+        filterInputs.host.value = host;
+        filterInputs.host.dispatchEvent(new Event('input', { bubbles: true }));
+        filterBar.style.display = 'flex';
+        storageSet(FILTER_BAR_STORAGE, '1');
+        updateFilterBadge();
+        clearCaptureSelection();
+        selectedId = undefined;
+        currentDetail = undefined;
+        renderDetail();
+        void refreshCaptures();
+      });
+      card.appendChild(filterBtn);
+    }
+
+    let synced = false;
+    const syncGuide = (): void => {
+      const trusted = caInfoCache?.trusted === true;
+      const mitmOk = mitmEnabled === true;
+      const ready = mitmOk && trusted;
+      readyBox.className = `connect-ready ${ready ? 'ok' : 'warn'}`;
+      readyBox.textContent = ready ? t('detail.decryptReady') : t('detail.decryptPending');
+      if (!synced) {
+        settings.open = connectSettingsOpen ?? !ready;
+        synced = true;
+      }
+      mitmBadge.className = `step-badge ${mitmOk ? 'ok' : 'warn'}`;
+      mitmBadge.textContent = mitmOk ? t('detail.enabled') : t('detail.disabled');
+      caBadge.className = `step-badge ${trusted ? 'ok' : 'warn'}`;
+      caBadge.textContent = trusted ? t('detail.caTrusted') : t('detail.caNotTrusted');
+      if (enableBtn) enableBtn.style.display = mitmOk ? 'none' : '';
+      if (installBtn) {
+        installBtn.className = trusted ? 'btn sm' : 'btn sm primary';
+        installBtn.textContent = trusted ? t('detail.reinstallCa') : t('detail.installCa');
+      }
+      retryHint.style.display = ready ? 'none' : '';
+    };
+    if (transport.getCaInfo) void loadCaInfo().then(syncGuide);
+    else syncGuide();
+    parent.appendChild(card);
+  }
 
   function renderDetail(): void {
     captureDetail.innerHTML = '';
-    if (!selectedId) {
-      const empty = el('div', 'empty');
-      empty.innerHTML = `<div><div class="big">▣</div>${t('detail.empty')}</div>`;
-      captureDetail.appendChild(empty);
-      return;
-    }
+    // 未选中任何一行时完全隐藏右侧详情区与分隔线，列表占满整个宽度
+    capturesLayout.classList.toggle('no-detail', !selectedId);
+    if (!selectedId) return;
+    capturesSplitter?.apply();
     const summary = captures.find((item) => item.id === selectedId);
     const headBox = el('div', 'detail-head');
     const line = el('div', 'line');
@@ -1644,6 +2061,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     const tabs = el('div', 'detail-tabs');
     const tabDefs: Array<[typeof detailTab, string]> = [
       ['general', t('detail.tabGeneral')],
+      ['preview', t('detail.tabPreview')],
       ['request', t('detail.tabRequest')],
       ['response', t('detail.tabResponse')],
       ['rules', t('detail.tabRules')]
@@ -1664,6 +2082,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       return;
     }
     const detail = currentDetail;
+    if (detail.method === 'CONNECT') appendConnectGuide(body, detail);
 
     if (detailTab === 'general') {
       const kv = el('div', 'kv');
@@ -1687,6 +2106,8 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
         kv.append(el('span', 'k', key), el('span', 'v', value));
       }
       body.appendChild(kv);
+      appendHeaderSection(body, t('detail.responseHeaders'), detail.resHeaders);
+      appendHeaderSection(body, t('detail.requestHeaders'), detail.reqHeaders);
       return;
     }
 
@@ -1713,15 +2134,95 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       return;
     }
 
+    const mime = (detail.resHeaders['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (detailTab === 'preview') {
+      const toolbar = el('div', 'body-toolbar');
+      const info = el('span', 'hint', `${mime || '—'} · ${formatSize(detail.resBodySize)}`);
+      toolbar.append(info);
+      if (detail.resTruncated) toolbar.append(el('span', 'hint warn', t('detail.truncated')));
+      if (mime.startsWith('image/') && detail.resBase64) {
+        const dataUrl = `data:${mime};base64,${detail.resBase64}`;
+        const openLink = el('a', 'btn sm', t('detail.openImage')) as HTMLAnchorElement;
+        openLink.href = dataUrl;
+        openLink.target = '_blank';
+        openLink.rel = 'noopener noreferrer';
+        const name = detail.url.split('?')[0].split('/').pop() || 'capture';
+        const downloadLink = el('a', 'btn sm', t('detail.download')) as HTMLAnchorElement;
+        downloadLink.href = dataUrl;
+        downloadLink.download = name;
+        toolbar.append(el('span', 'spacer'), openLink, downloadLink);
+        body.appendChild(toolbar);
+        const wrap = el('div', 'preview-image-wrap');
+        const img = el('img', 'preview-image') as HTMLImageElement;
+        img.src = dataUrl;
+        img.alt = detail.url;
+        wrap.appendChild(img);
+        body.appendChild(wrap);
+        return;
+      }
+      if (detail.resBody) {
+        const lang = detectLanguage(mime, detail.resBody);
+        const formatted = formatCode(detail.resBody, lang);
+        const copyBtn = el('button', 'btn sm', t('common.copy'));
+        copyBtn.addEventListener('click', () => {
+          navigator.clipboard?.writeText(formatted);
+          toast(t('common.copied'));
+        });
+        toolbar.append(el('span', 'spacer'), copyBtn);
+        body.appendChild(toolbar);
+        appendCodeBlock(body, formatted, lang, true, true);
+        return;
+      }
+      body.appendChild(toolbar);
+      body.appendChild(el('div', 'empty', t('detail.previewEmpty')));
+      return;
+    }
+
     const isRequest = detailTab === 'request';
     const headers = isRequest ? detail.reqHeaders : detail.resHeaders;
     const raw = isRequest ? detail.reqBody : detail.resBody;
+    const bodyBase64 = isRequest ? detail.reqBase64 : detail.resBase64;
+    const bodyBinary = isRequest ? detail.reqBinary : detail.resBinary;
+    const bodySize = isRequest ? detail.reqBodySize : detail.resBodySize;
+    const bodyTruncated = isRequest ? detail.reqTruncated : detail.resTruncated;
+    const bodyEncoding = isRequest ? detail.reqEncoding : detail.resEncoding;
+    const bodyMime = (headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    appendHeaderSection(body, isRequest ? t('detail.requestHeaders') : t('detail.responseHeaders'), headers);
+
+    // 默认只展示头部，内容需显式展开，避免大响应/二进制直接刷屏
+    if (!detailBodyExpanded) {
+      const toggle = el('button', 'btn sm primary', t('detail.showBody', { size: formatSize(bodySize) }));
+      toggle.addEventListener('click', () => {
+        detailBodyExpanded = true;
+        renderDetail();
+      });
+      const expand = el('div', 'body-expand');
+      expand.appendChild(toggle);
+      body.appendChild(expand);
+      return;
+    }
+    if (bodyBinary) {
+      body.appendChild(el('div', 'sub', t('detail.binaryHint', { size: formatSize(bodySize) })));
+      if (bodyMime.startsWith('image/') && bodyBase64) {
+        const dataUrl = `data:${bodyMime};base64,${bodyBase64}`;
+        const wrap = el('div', 'preview-image-wrap');
+        const img = el('img', 'preview-image') as HTMLImageElement;
+        img.src = dataUrl;
+        img.alt = detail.url;
+        wrap.appendChild(img);
+        body.appendChild(wrap);
+      }
+      if (bodyTruncated) body.appendChild(el('div', 'hint warn', t('detail.truncated')));
+      return;
+    }
+
     const toolbar = el('div', 'body-toolbar');
     const copyBtn = el('button', 'btn sm', t('common.copy'));
     const prettyBtn = el('button', `btn sm${detailBodyMode === 'pretty' ? ' primary' : ''}`, t('detail.pretty'));
     const rawBtn = el('button', `btn sm${detailBodyMode === 'raw' ? ' primary' : ''}`, t('detail.raw'));
-    const hint = el('span', 'hint', t('common.chars', { n: formatSize(raw.length) }));
-    toolbar.append(prettyBtn, rawBtn, copyBtn, hint);
+    const hint = el('span', 'hint', `${bodyMime || '—'} · ${t('common.chars', { n: formatSize(raw.length) })}${bodyEncoding ? ` · ${bodyEncoding}` : ''}`);
+    toolbar.append(prettyBtn, rawBtn, copyBtn, el('span', 'spacer'), hint);
+    if (bodyTruncated) toolbar.append(el('span', 'hint warn', t('detail.truncated')));
     prettyBtn.addEventListener('click', () => {
       detailBodyMode = 'pretty';
       renderDetail();
@@ -1735,16 +2236,15 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       toast(t('common.copied'));
     });
     body.appendChild(toolbar);
-    const kv = el('div', 'kv');
-    for (const [key, value] of Object.entries(headers)) {
-      kv.append(el('span', 'k', key), el('span', 'v', value));
+    if (!raw) {
+      body.appendChild(el('div', 'empty', t('common.none')));
+      return;
     }
-    body.appendChild(kv);
-    body.appendChild(el('div', 'sub', ' '));
-    const pretty = detailBodyMode === 'pretty' ? tryFormatJson(raw) : null;
-    const pre = el('pre', 'mono');
-    pre.textContent = pretty ?? (raw || t('common.none'));
-    body.appendChild(pre);
+    if (detailBodyMode === 'pretty') {
+      appendCodeBlock(body, raw, detectLanguage(bodyMime, raw), true);
+    } else {
+      appendCodeBlock(body, raw, 'text', false);
+    }
   }
 
   async function loadDetail(id: string): Promise<void> {
@@ -1763,11 +2263,12 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     selectedId = id;
     currentDetail = undefined;
     detailTab = 'general';
-    renderCaptureTable();
+    detailBodyExpanded = false;
     renderDetail();
+    renderCaptureTable();
     await refreshCaptures();
-    renderCaptureTable();
     renderDetail();
+    renderCaptureTable();
     void loadDetail(id);
   }
 
@@ -1783,6 +2284,12 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     void loadRules().then(() => toast(t('rules.reloaded')));
   };
   window.addEventListener('jproxy:rules', onRules);
+  const onStatusPush = (): void => void refreshStatus();
+  const onCapturesPush = (): void => {
+    if (!paused) void refreshCaptures();
+  };
+  window.addEventListener('jproxy:status', onStatusPush);
+  window.addEventListener('jproxy:captures', onCapturesPush);
 
   // ───── 插件 ─────
   const pluginsView = views.get('plugins')!;
@@ -2026,6 +2533,9 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       unwatchSystemLocale();
       window.removeEventListener('jproxy:navigate', onNavigate);
       window.removeEventListener('jproxy:rules', onRules);
+      window.removeEventListener('jproxy:status', onStatusPush);
+      window.removeEventListener('jproxy:captures', onCapturesPush);
+      resizingColumn = false;
       tableWrap.removeEventListener('pointerdown', onCapturePointerDown);
       document.removeEventListener('pointermove', onCapturePointerMove);
       document.removeEventListener('pointerup', onCapturePointerUp);

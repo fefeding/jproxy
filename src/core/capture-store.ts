@@ -2,6 +2,7 @@
 
 import type { RequestContext } from '../types';
 import { isManagementAuthority } from './util';
+import { decodeCaptureBody } from './capture-body';
 import { filterCaptureItems } from '../ui/capture-filter';
 
 // 过滤逻辑本身与 DOM/Node 无关，放在 ui/capture-filter 供浏览器与 core 共用；此处重导出保持 core API。
@@ -25,6 +26,14 @@ export function isManagementCapture(ctx: RequestContext, managePort: number): bo
 export type CaptureJson = Omit<RequestContext, 'reqBody' | 'resBody' | 'matchedRules'> & {
   reqBody: string;
   resBody: string;
+  reqBase64?: string;
+  resBase64?: string;
+  reqBinary?: boolean;
+  resBinary?: boolean;
+  reqTruncated?: boolean;
+  resTruncated?: boolean;
+  reqEncoding?: string;
+  resEncoding?: string;
   matchedRules: string[];
 };
 
@@ -56,15 +65,25 @@ export type CaptureSummary = Pick<
   mimeType: string;
 };
 
-const MAX_BODY = 64 * 1024;
-
-/** 把 Context 转成可 JSON 化的数据（body 截到 64KB 并转 UTF-8 文本） */
+/** 把 Context 转成可 JSON 化的数据（自动解压并按 charset 解码，body 截到 256KB） */
 export function captureToJson(ctx: RequestContext): CaptureJson {
-  const { reqBody, resBody, matchedRules, ...rest } = ctx;
+  const { reqBody, resBody, reqHeaders, resHeaders, matchedRules, ...rest } = ctx;
+  const request = decodeCaptureBody(reqBody, reqHeaders);
+  const response = decodeCaptureBody(resBody, resHeaders);
   return {
     ...rest,
-    reqBody: bodyText(reqBody),
-    resBody: bodyText(resBody),
+    reqHeaders: request.headers,
+    resHeaders: response.headers,
+    reqBody: request.text,
+    resBody: response.text,
+    reqBase64: request.base64,
+    resBase64: response.base64,
+    reqBinary: request.isBinary,
+    resBinary: response.isBinary,
+    ...(request.truncated ? { reqTruncated: true } : {}),
+    ...(response.truncated ? { resTruncated: true } : {}),
+    ...(request.encoding ? { reqEncoding: request.encoding } : {}),
+    ...(response.encoding ? { resEncoding: response.encoding } : {}),
     matchedRules: matchedRules.map((rule) => rule.raw)
   };
 }
@@ -94,12 +113,6 @@ export function captureToSummary(ctx: RequestContext): CaptureSummary {
     resBodySize: ctx.resBody?.length ?? 0,
     mimeType: ctx.resHeaders['content-type'] || ctx.reqHeaders['content-type'] || ''
   };
-}
-
-function bodyText(body: Buffer | null): string {
-  if (!body) return '';
-  const text = body.subarray(0, MAX_BODY).toString('utf8');
-  return body.length > MAX_BODY ? `${text}\n… (truncated)` : text;
 }
 
 export type CaptureStoreEventType = 'push' | 'remove' | 'clear' | 'pause';

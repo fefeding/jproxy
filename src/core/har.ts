@@ -7,6 +7,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { RequestContext } from '../types';
+import { decodeCaptureBody, decodeCaptureBodyAsync } from './capture-body';
+import type { DecodedBody } from './capture-body';
 
 /**
  * 版本号唯一由 package.json 提供；源码、库 dist 与 VS Code CJS bundle 的目录不同，依次尝试。
@@ -73,7 +75,7 @@ interface HarEntry {
     statusText: string;
     httpVersion: string;
     headers: HarHeader[];
-    content: { size: number; mimeType: string; text?: string };
+    content: { size: number; mimeType: string; compression?: number; text?: string; comment?: string };
     redirectURL: string;
     headersSize: number;
     bodySize: number;
@@ -83,7 +85,7 @@ interface HarEntry {
   comment?: string;
 }
 
-const MAX_TEXT = 64 * 1024;
+const MAX_HAR_TEXT = 64 * 1024;
 
 function toHeaders(record: Record<string, string>): HarHeader[] {
   return Object.entries(record).map(([name, value]) => ({ name, value }));
@@ -92,11 +94,6 @@ function toHeaders(record: Record<string, string>): HarHeader[] {
 function isTextLike(mime: string): boolean {
   if (!mime) return true;
   return /^(text\/|application\/(json|javascript|xml|x-www-form-urlencoded|graphql))/i.test(mime);
-}
-
-function bodyText(body: Buffer | null, mime: string): string | undefined {
-  if (!body || !body.length || !isTextLike(mime)) return undefined;
-  return body.subarray(0, MAX_TEXT).toString('utf8');
 }
 
 function queryStringOf(url: string): Array<{ name: string; value: string }> {
@@ -112,14 +109,22 @@ function safeUrl(raw: string, https: boolean): string {
   return `${https ? 'https' : 'http'}://${raw}`;
 }
 
-/** 单条记录 → HAR entry */
-export function toHarEntry(ctx: RequestContext): HarEntry {
+function buildHarEntry(ctx: RequestContext, requestDecoded: DecodedBody, responseDecoded: DecodedBody): HarEntry {
   const reqMime = ctx.reqHeaders['content-type'] || '';
   const resMime = ctx.resHeaders['content-type'] || '';
   const duration = ctx.timing.duration ?? 0;
   const wait = ctx.timing.firstByte ?? duration;
-  const requestText = bodyText(ctx.reqBody, reqMime);
-  const responseText = bodyText(ctx.resBody, resMime);
+  const reqWire = ctx.reqBody?.length ?? 0;
+  const resWire = ctx.resBody?.length ?? 0;
+  const resDecodedSize = responseDecoded.size ?? resWire;
+  const requestText = isTextLike(reqMime) && reqWire ? requestDecoded.text : undefined;
+  const responseText = isTextLike(resMime) && resWire ? responseDecoded.text : undefined;
+  const comments = [
+    ctx.error ? `jproxy error: ${ctx.error}` : '',
+    requestDecoded.truncated || responseDecoded.truncated ? 'body truncated' : ''
+  ]
+    .filter(Boolean)
+    .join('; ');
 
   return {
     startedDateTime: new Date(ctx.startedAt).toISOString(),
@@ -128,11 +133,12 @@ export function toHarEntry(ctx: RequestContext): HarEntry {
       method: ctx.method,
       url: safeUrl(ctx.url, ctx.isHttps),
       httpVersion: ctx.httpVersion,
+      // HAR 保留线上原始头（含 content-encoding / content-length），与 bodySize 一致
       headers: toHeaders(ctx.reqHeaders),
       queryString: queryStringOf(ctx.url),
       ...(requestText !== undefined ? { postData: { mimeType: reqMime, text: requestText } } : {}),
       headersSize: -1,
-      bodySize: ctx.reqBody?.length ?? 0
+      bodySize: reqWire
     },
     response: {
       status: ctx.statusCode,
@@ -140,13 +146,16 @@ export function toHarEntry(ctx: RequestContext): HarEntry {
       httpVersion: ctx.httpVersion,
       headers: toHeaders(ctx.resHeaders),
       content: {
-        size: ctx.resBody?.length ?? 0,
+        // HAR 规范：content.size 为解压后内容长度，bodySize 为线上接收长度
+        size: resDecodedSize,
         mimeType: resMime || 'application/octet-stream',
-        ...(responseText !== undefined ? { text: responseText } : {})
+        ...(resWire > resDecodedSize ? { compression: resWire - resDecodedSize } : {}),
+        ...(responseText !== undefined ? { text: responseText } : {}),
+        ...(responseDecoded.truncated ? { comment: 'body truncated' } : {})
       },
       redirectURL: ctx.resHeaders.location || '',
       headersSize: -1,
-      bodySize: ctx.resBody?.length ?? 0
+      bodySize: resWire
     },
     cache: {},
     timings: {
@@ -156,16 +165,48 @@ export function toHarEntry(ctx: RequestContext): HarEntry {
       wait,
       receive: Math.max(0, duration - wait)
     },
-    ...(ctx.error ? { comment: `jproxy error: ${ctx.error}` } : {})
+    ...(comments ? { comment: comments } : {})
   };
 }
 
-/** 多条记录 → HAR 文档 */
+/** 单条记录 → HAR entry（同步版本） */
+export function toHarEntry(ctx: RequestContext): HarEntry {
+  return buildHarEntry(
+    ctx,
+    decodeCaptureBody(ctx.reqBody, ctx.reqHeaders, MAX_HAR_TEXT),
+    decodeCaptureBody(ctx.resBody, ctx.resHeaders, MAX_HAR_TEXT)
+  );
+}
+
+/** 多条记录 → HAR 文档（同步版本） */
 export function toHar(entries: RequestContext[], creator = 'jproxy', preserveOrder = false): string {
-  const harEntries = (preserveOrder
-    ? entries.slice()
-    : entries.slice().sort((a, b) => a.startedAt - b.startedAt)
-  ).map(toHarEntry);
+  const ordered = preserveOrder ? entries.slice() : entries.slice().sort((a, b) => a.startedAt - b.startedAt);
+  return JSON.stringify(
+    {
+      log: {
+        version: '1.2',
+        creator: { name: creator, version: getVersion() },
+        entries: ordered.map(toHarEntry)
+      }
+    },
+    null,
+    2
+  );
+}
+
+/** 异步导出：解压不阻塞事件循环，并周期性让出控制权 */
+export async function toHarAsync(entries: RequestContext[], creator = 'jproxy', preserveOrder = false): Promise<string> {
+  const ordered = preserveOrder ? entries.slice() : entries.slice().sort((a, b) => a.startedAt - b.startedAt);
+  const harEntries: HarEntry[] = [];
+  for (let i = 0; i < ordered.length; i += 1) {
+    const ctx = ordered[i];
+    const [requestDecoded, responseDecoded] = await Promise.all([
+      decodeCaptureBodyAsync(ctx.reqBody, ctx.reqHeaders, MAX_HAR_TEXT),
+      decodeCaptureBodyAsync(ctx.resBody, ctx.resHeaders, MAX_HAR_TEXT)
+    ]);
+    harEntries.push(buildHarEntry(ctx, requestDecoded, responseDecoded));
+    if (i % 16 === 15) await new Promise<void>((resolve) => setImmediate(resolve));
+  }
   return JSON.stringify(
     {
       log: {

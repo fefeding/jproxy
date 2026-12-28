@@ -22,7 +22,7 @@ interface RawResponse {
 }
 
 export class LocalClient {
-  constructor(readonly port: number) {}
+  constructor(readonly port: number, readonly token?: string) {}
 
   private request(method: string, route: string, body?: unknown): Promise<RawResponse> {
     const payload = body === undefined ? undefined : JSON.stringify(body);
@@ -33,9 +33,10 @@ export class LocalClient {
           port: this.port,
           path: route,
           method,
-          headers: payload
-            ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
-            : undefined
+          headers: {
+            ...(payload ? { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) } : {}),
+            ...(this.token ? { 'x-jproxy-token': this.token } : {})
+          }
         },
         (res) => {
           const chunks: Buffer[] = [];

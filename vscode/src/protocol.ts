@@ -23,7 +23,9 @@ export type HostRequest =
   | { id: number; method: 'stopProxy' }
   | { id: number; method: 'setSystemProxy'; address: string | null }
   | { id: number; method: 'setCapturePaused'; paused: boolean }
-  | { id: number; method: 'installCa' };
+  | { id: number; method: 'installCa' }
+  | { id: number; method: 'getCaInfo' }
+  | { id: number; method: 'setMitm'; enabled: boolean };
 
 /** Webview → 宿主：界面语言变化通知（宿主状态栏/树视图跟随） */
 export type WebviewLocale = { kind: 'locale'; locale: 'zh-CN' | 'en-US' };
@@ -75,12 +77,16 @@ export interface HostStatus {
   /** 独立 h2c 监听器的实际端口；0 = 未启用/不可用（共享实例仅按远端状态回填） */
   h2Port: number;
   managePort: number;
+  /** 控制台与代理共用同一端口 */
+  sharedPort?: boolean;
   rulesFile: string;
   rules: number;
   captures: number;
   capturesPaused?: boolean;
   /** 当前宿主能否设置系统代理；本地编辑器实例无宿主 API，仅复用 CLI 实例时可用 */
   systemProxySupported?: boolean;
+  /** HTTPS MITM 是否开启 */
+  mitm?: boolean;
   pid: number;
   owner?: 'cli' | 'vscode' | 'unknown';
   shared?: boolean;

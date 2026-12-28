@@ -1,5 +1,7 @@
 import * as vscode from 'vscode';
+import crypto from 'node:crypto';
 import http from 'node:http';
+import type { Socket } from 'node:net';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -10,12 +12,16 @@ import {
   ForwardProxy,
   defaultCADir,
   ensureCA,
+  caInstallCommand,
+  installCaCert,
+  isCaTrusted,
   defaultRulesComment,
   captureToSummary,
+  decodeCaptureBodyAsync,
   parseRules,
   getOperatorReference,
   getPlugins,
-  toHar,
+  toHarAsync,
   validateRules,
   testPattern,
   acquireInstance,
@@ -23,6 +29,9 @@ import {
   controlPath,
   describeInstanceResolution,
   localInstanceIdentity,
+  loadConfig,
+  probePort,
+  readInstance,
   readStopControl,
   releaseInstance,
   removeStopControl,
@@ -32,7 +41,11 @@ import {
   initializeRules,
   migrateLegacyRules,
   saveRules as saveRulesFile,
-  watchRulesFile
+  watchRulesFile,
+  ManageServer,
+  denyManagement,
+  isLoopbackAddress,
+  isManageRequest
 } from '@jproxy/core';
 import type { CaptureSummary, InstanceInfo, RuleValidation, RulesPaths } from '@jproxy/core';
 import type { RuleOption } from '@jproxy/core/ui/console-app';
@@ -51,6 +64,9 @@ let sharedClient: LocalClient | undefined;
 let sharedInfo: InstanceInfo | undefined;
 let panel: vscode.WebviewPanel | undefined;
 let treeProvider: CaptureTreeProvider | undefined;
+let manageServer: ManageServer | undefined;
+let sharedServer: http.Server | undefined;
+let sharedSockets: Set<Socket> | undefined;
 let statusBar: vscode.StatusBarItem;
 let webviewReady = false;
 let pendingNavigation: NavigateRequest | undefined;
@@ -58,6 +74,7 @@ let unwatchRules: (() => void) | undefined;
 let watchedRulesFile = '';
 let unwatchControl: (() => void) | undefined;
 let capturePollTimer: ReturnType<typeof setInterval> | undefined;
+let detectTimer: ReturnType<typeof setInterval> | undefined;
 let lastCaptures: CaptureSummary[] = [];
 let lastCaptureCount = 0;
 let captureSeq = 0;
@@ -67,15 +84,16 @@ let sharedRulesFile = '';
 let localRulePaths: Required<RulesPaths> | undefined;
 // 复用模式下从远端 /api/status 同步来的真实状态，避免 rules/rulesFile 显示为 0 / 本地路径。
 let remoteStatus: Record<string, unknown> | undefined;
+let detectInFlight: Promise<void> | undefined;
+/** 实例状态代数：异步探测/启动/停止返回时据此丢弃过期结果。 */
+let stateGeneration = 0;
+let caOutput: vscode.OutputChannel | undefined;
 
 // 宿主侧文案默认跟随 VSCode 显示语言；Webview 内切换语言后会同步覆盖这里。
 setLocale((vscode.env.language || '').toLowerCase().startsWith('en') ? 'en-US' : 'zh-CN');
 
 function getNonce(): string {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let text = '';
-  for (let i = 0; i < 32; i++) text += alphabet[Math.floor(Math.random() * alphabet.length)];
-  return text;
+  return crypto.randomBytes(16).toString('hex');
 }
 
 /**
@@ -201,43 +219,6 @@ function ownerLabel(): 'cli' | 'vscode' | 'unknown' {
   return 'unknown';
 }
 
-/** 复用实例的完整归属，区分同时安装的多个代码工具/多个窗口。 */
-function sharedOwnerDetail(): string {
-  const base = t(sharedInfo?.owner === 'cli' ? 'vscode.ownerCli' : 'vscode.ownerVscode');
-  const app = (remoteStatus?.app as string | undefined) || sharedInfo?.app;
-  const workspace = (remoteStatus?.workspace as string | undefined) || sharedInfo?.workspace;
-  const host = (remoteStatus?.host as string | undefined) || sharedInfo?.host;
-  const parts = [base];
-  if (app && app !== base) parts.push(app);
-  if (workspace) parts.push(workspace);
-  if (host) parts.push(host);
-  return parts.join(' · ');
-}
-
-interface CaptureItem {
-  kind: 'capture';
-  summary: CaptureSummary;
-}
-
-interface ActionItem {
-  kind: 'action';
-  id: string;
-  label: string;
-  icon: string;
-  command: string;
-  args?: NavigateRequest[];
-  description?: string;
-  tooltip?: string;
-}
-
-interface CapturesGroupItem {
-  kind: 'captures';
-}
-
-type TreeNode = CaptureItem | ActionItem | CapturesGroupItem;
-
-const CAPTURES_GROUP: CapturesGroupItem = { kind: 'captures' };
-
 async function captureList(limit: number, rule?: string): Promise<{ total: number; items: CaptureSummary[] }> {
   if (sharedClient) {
     const data = await sharedClient.getCaptures('', limit, rule);
@@ -260,7 +241,17 @@ async function localRuleOptions(): Promise<RuleOption[]> {
   }));
 }
 
-class CaptureTreeProvider implements vscode.TreeDataProvider<TreeNode> {
+interface ActionItem {
+  id: string;
+  label: string;
+  icon: string;
+  command: string;
+  args?: NavigateRequest[];
+  tooltip?: string;
+}
+
+/** 左侧只保留导航菜单；抓包记录全部在右侧控制台页面展示。 */
+class CaptureTreeProvider implements vscode.TreeDataProvider<ActionItem> {
   private readonly emitter = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.emitter.event;
 
@@ -268,108 +259,43 @@ class CaptureTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     this.emitter.fire();
   }
 
-  getTreeItem(element: TreeNode): vscode.TreeItem {
-    if (element.kind === 'capture') {
-      const item = new vscode.TreeItem(
-        `${element.summary.method} ${element.summary.url}`,
-        vscode.TreeItemCollapsibleState.None
-      );
-      item.description = String(element.summary.statusCode);
-      const matched = element.summary.matchedRules.join(', ') || t('vscode.none');
-      item.tooltip = `${element.summary.method} ${element.summary.url}\n${t('vscode.matchedRules', { rules: matched })}`;
-      item.command = {
-        command: 'jproxy.showDashboard',
-        title: t('vscode.openPanel'),
-        arguments: [{ view: 'captures', captureId: element.summary.id }]
-      };
-      item.iconPath = new vscode.ThemeIcon('arrow-right');
-      return item;
-    }
-
-    if (element.kind === 'captures') {
-      const item = new vscode.TreeItem(
-        t('vscode.capturesSection', { n: lastCaptureCount }),
-        vscode.TreeItemCollapsibleState.Expanded
-      );
-      item.iconPath = new vscode.ThemeIcon('list-unordered');
-      item.contextValue = 'jproxy.captures.group';
-      item.command = {
-        command: 'jproxy.showDashboard',
-        title: t('vscode.openDashboard'),
-        arguments: [{ view: 'captures' }]
-      };
-      return item;
-    }
-
+  getTreeItem(element: ActionItem): vscode.TreeItem {
     const item = new vscode.TreeItem(element.label, vscode.TreeItemCollapsibleState.None);
     item.id = element.id;
     item.iconPath = new vscode.ThemeIcon(element.icon);
-    item.description = element.description;
     item.tooltip = element.tooltip || element.label;
     item.command = { command: element.command, title: element.label, arguments: element.args };
     item.contextValue = `jproxy.action.${element.id}`;
     return item;
   }
 
-  async getChildren(element?: TreeNode): Promise<TreeNode[]> {
-    if (!element) {
-      const running = isRunning();
-      const port = runningPort();
-      const suffix = sharedClient ? ` · ${sharedOwnerDetail()}` : '';
-      const navItem = (id: string, label: string, view: NavigateRequest['view'], icon: string): ActionItem => ({
-        kind: 'action',
-        id: `view-${id}`,
-        label,
-        icon,
+  getChildren(element?: ActionItem): ActionItem[] {
+    if (element) return [];
+    const running = isRunning();
+    const port = runningPort();
+    const navItem = (id: string, label: string, view: NavigateRequest['view'], icon: string): ActionItem => ({
+      id: `view-${id}`,
+      label,
+      icon,
+      command: 'jproxy.showDashboard',
+      args: [{ view }],
+      tooltip: label
+    });
+    return [
+      {
+        id: 'status',
+        label: running ? t('vscode.statusRunningLabel', { port }) : t('vscode.statusStoppedLabel'),
+        icon: running ? 'radio-tower' : 'circle-slash',
         command: 'jproxy.showDashboard',
-        args: [{ view }],
-        tooltip: label
-      });
-      return [
-        {
-          kind: 'action',
-          id: 'status',
-          label: running
-            ? `${t('vscode.statusRunningLabel', { port })}${suffix}`
-            : t('vscode.statusStoppedLabel'),
-          icon: running ? 'radio-tower' : 'circle-slash',
-          command: 'jproxy.showDashboard',
-          args: [{ view: 'overview' }],
-          tooltip: running
-            ? sharedClient
-              ? t('vscode.runningTooltipShared', { owner: sharedOwnerDetail() })
-              : t('vscode.runningTooltip')
-            : t('vscode.stoppedTooltip')
-        },
-        navItem('overview', t('nav.overview'), 'overview', 'dashboard'),
-        navItem('rules', t('nav.rules'), 'rules', 'edit'),
-        CAPTURES_GROUP,
-        navItem('plugins', t('nav.plugins'), 'plugins', 'extensions'),
-        navItem('docs', t('nav.docs'), 'docs', 'book')
-      ];
-    }
-
-    if (element.kind === 'captures') {
-      let items: TreeNode[] = [];
-      try {
-        items = (await captureList(80)).items.map((summary) => ({ kind: 'capture', summary }));
-      } catch {
-        items = [];
-      }
-      if (items.length) return items;
-      return [{
-        kind: 'action',
-        id: 'no-captures',
-        label: t('vscode.noCaptures'),
-        icon: 'info',
-        command: 'jproxy.showDashboard',
-        args: [{ view: 'captures' }],
-        description: t('vscode.noCapturesHint'),
-        tooltip: t('vscode.noCapturesHint')
-      }];
-    }
-
-    return [];
+        args: [{ view: 'overview' }],
+        tooltip: running ? t('vscode.runningTooltip') : t('vscode.stoppedTooltip')
+      },
+      navItem('overview', t('nav.overview'), 'overview', 'dashboard'),
+      navItem('rules', t('nav.rules'), 'rules', 'edit'),
+      navItem('captures', t('nav.captures'), 'captures', 'list-unordered'),
+      navItem('plugins', t('nav.plugins'), 'plugins', 'extensions'),
+      navItem('docs', t('nav.docs'), 'docs', 'book')
+    ];
   }
 }
 
@@ -385,7 +311,6 @@ function postCaptures(): void {
       lastCaptures = items;
       lastCaptureCount = total;
       post({ kind: 'push', type: 'captures', items });
-      treeProvider?.refresh();
     })
     .catch(() => {
       // 复用模式下远端抓包读取失败，计入探活失败以触发自愈。
@@ -403,6 +328,7 @@ function postRules(): void {
 
 function postStatus(): void {
   post({ kind: 'push', type: 'status', ...statusPayload() });
+  treeProvider?.refresh();
 }
 
 function postNavigate(request: NavigateRequest): void {
@@ -428,18 +354,22 @@ function statusPayload(): HostStatus {
     remote && typeof remote[key] === 'number' ? (remote[key] as number) : undefined;
   const remoteStr = (key: string): string | undefined =>
     remote && typeof remote[key] === 'string' ? (remote[key] as string) : undefined;
+  const remoteBool = (key: string): boolean | undefined =>
+    remote && typeof remote[key] === 'boolean' ? (remote[key] as boolean) : undefined;
   return {
     running,
     port: runningPort(),
     h2Port: runningH2Port(),
-    managePort: 0,
+    managePort: remoteNum('managePort') || (running ? runningPort() : 0),
+    sharedPort: running ? (remoteBool('sharedPort') ?? true) : undefined,
     rulesFile: rulesFile(),
     rules: proxy ? proxy.engine.getRuleSet().rules.length : (remoteNum('rules') ?? 0),
     captures: shared ? (remoteNum('captures') ?? lastCaptureCount) : captures.size,
     // 复用实例尚未同步到状态时不报 false，避免覆盖 UI 刚恢复的暂停偏好。
     capturesPaused: remotePaused ?? (shared ? undefined : captures.isPaused),
-    // 复用 CLI 实例可走其管理 API；本地实例只能提示手动设置，控制台应隐藏该控件
-    systemProxySupported: shared,
+    // 仅远端明确支持（CLI 实例）时展示系统代理控件；编辑器扩展宿主不提供 OS 代理设置。
+    systemProxySupported: shared ? (remoteBool('systemProxySupported') ?? ownerLabel() === 'cli') : false,
+    mitm: proxy ? proxy.isMitmEnabled : (remoteBool('mitm') ?? false),
     pid: sharedInfo?.pid || process.pid,
     owner: ownerLabel(),
     shared,
@@ -463,12 +393,18 @@ const SHARED_FAILURE_LIMIT = 3;
 
 async function probeShared(): Promise<void> {
   const client = sharedClient;
+  const info = sharedInfo;
   if (!client) return;
   try {
     const status = await client.getStatus();
+    // 探测期间实例可能已切换/停止，过期响应不得覆盖当前状态或触发失败计数。
+    if (sharedClient !== client || sharedInfo !== info) return;
     remoteStatus = status;
     const port = typeof status.port === 'number' ? status.port : 0;
-    if (port && port !== runningPort()) return; // 端口上的实例已换，交给失败路径处理
+    if (port && port !== client.port) {
+      noteSharedFailure();
+      return; // 端口上的实例已换，交给失败路径处理
+    }
     sharedFailures = 0;
     const rf = typeof status.rulesFile === 'string' ? status.rulesFile : '';
     if (rf && rf !== sharedRulesFile) {
@@ -477,7 +413,7 @@ async function probeShared(): Promise<void> {
     }
     postStatus(); // 同步真实 rules/captures 到 webview
   } catch {
-    noteSharedFailure();
+    if (sharedClient === client && sharedInfo === info) noteSharedFailure();
   }
 }
 
@@ -490,6 +426,7 @@ function noteSharedFailure(): void {
 /** 远端实例消失后清理共享状态，回到“未运行”，避免永久显示陈旧的运行中。 */
 async function detachSharedInstance(): Promise<void> {
   if (!sharedClient) return;
+  stateGeneration += 1;
   const info = sharedInfo;
   sharedClient = undefined;
   sharedInfo = undefined;
@@ -504,7 +441,6 @@ async function detachSharedInstance(): Promise<void> {
   lastCaptureCount = 0;
   captureSeq += 1;
   if (statusBar) syncStatusBar(statusBar);
-  treeProvider?.refresh();
   postCaptures();
   postStatus();
 }
@@ -523,17 +459,39 @@ function stopCapturePolling(): void {
 }
 
 async function closeLocalProxy(): Promise<void> {
+  stateGeneration += 1;
   const current = proxy;
+  const manage = manageServer;
+  const server = sharedServer;
+  const sockets = sharedSockets;
   proxy = undefined;
-  if (current) await current.close().catch(() => undefined);
+  manageServer = undefined;
+  sharedServer = undefined;
+  sharedSockets = undefined;
+  for (const socket of sockets || []) socket.destroy();
+  await Promise.all([
+    server?.listening ? new Promise<void>((resolve) => server.close(() => resolve())) : Promise.resolve(),
+    manage?.close().catch(() => undefined),
+    current?.close().catch(() => undefined)
+  ]);
   await releaseInstance(process.pid);
 }
 
 async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
   if (isRunning()) return;
+  stateGeneration += 1; // 使启动前进行中的实例探测结果作废
   // 用户可能在 activate 的路径初始化完成前就点击启动，这里再确保一次。
   if (!localRulePaths) await initializeRulePaths();
   const port = proxyPort();
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  const identity = localInstanceIdentity('vscode', {
+    app: (vscode.env as { appName?: string }).appName || 'VS Code',
+    workspace: folder ? path.basename(folder.uri.fsPath) : undefined
+  });
+  let created: ForwardProxy | undefined;
+  let manage: ManageServer | undefined;
+  let shared: http.Server | undefined;
+  let sockets: Set<Socket> | undefined;
   try {
     const resolution = await resolveInstance(port);
     if (resolution.kind === 'self') {
@@ -542,22 +500,20 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
       throw new Error(describeInstanceResolution(resolution));
     } else {
       const stored = await readStoredRules();
-      const folder = vscode.workspace.workspaceFolders?.[0];
+      const manageToken = crypto.randomBytes(16).toString('hex');
       const instance = await acquireInstance({
         pid: process.pid,
         port,
         startedAt: Date.now(),
         rulesFile: rulesFile(),
-        ...localInstanceIdentity('vscode', {
-          app: (vscode.env as { appName?: string }).appName || 'VS Code',
-          workspace: folder ? path.basename(folder.uri.fsPath) : undefined
-        })
+        manageToken,
+        ...identity
       });
       if (instance.pid !== process.pid) {
         throw new Error(describeInstanceResolution({ kind: 'self', info: instance, status: { open: true, jproxy: true } }));
       }
       const h2Port = configuredH2Port();
-      const created = new ForwardProxy({
+      created = new ForwardProxy({
         port,
         // 0 = 禁用：不要传 h2Port，否则核心会启动系统分配端口的 h2c 监听器。
         ...(h2Port > 0 ? { h2Port } : {}),
@@ -567,16 +523,75 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
         values: stored.values,
         onCapture: (ctx) => {
           captures.push(ctx);
-          treeProvider?.refresh();
           if (panel) postCaptures();
         },
         onLog: (message) => post({ kind: 'push', type: 'notice', message })
       });
-      await created.listen();
+      await created.init();
+      // 与 CLI 一样在代理端口共享管理端：/api/status 让其他 VS Code 窗口能识别并复用本实例，
+      // 同时提供 /api/captures、/api/rules 等接口供共享模式使用。
+      manage = new ManageServer({
+        port,
+        host: '127.0.0.1',
+        caDir: defaultCADir(),
+        requireToken: true,
+        manageToken,
+        engine: created.engine,
+        captures,
+        onRulesChanged: (raw, values) => saveRulesFile(raw, values, { rulesFile: rulesFile(), valuesFile: valuesFile() }),
+        actions: {
+          setMitm: async (enabled) => {
+            await created?.setMitm(enabled);
+            await vscode.workspace.getConfiguration('jproxy').update('mitm', enabled, vscode.ConfigurationTarget.Global);
+            postStatus();
+          },
+          getMitm: () => created?.isMitmEnabled ?? false
+        },
+        getStatus: () => ({
+          port: created!.listeningPort,
+          managePort: created!.listeningPort,
+          sharedPort: true,
+          h2Port: created!.h2ListeningPort,
+          pid: process.pid,
+          rulesFile: rulesFile(),
+          systemProxySupported: false,
+          ...identity
+        })
+      });
+      shared = http.createServer();
+      sockets = created.attach(
+        shared,
+        (req, res) => {
+          if (!isLoopbackAddress(req.socket.remoteAddress)) return denyManagement(req, res);
+          void manage!.handle(req, res);
+        },
+        (req) => isManageRequest(req, port)
+      );
+      await new Promise<void>((resolve, reject) => {
+        shared!.once('error', reject);
+        shared!.listen(port, '127.0.0.1', resolve);
+      });
+      const address = shared.address();
+      const actualPort = typeof address === 'object' && address ? address.port : port;
+      created.setListeningPort(actualPort);
+      manage.setListeningPort(actualPort);
+      await created.listenH2c();
       proxy = created;
+      manageServer = manage;
+      sharedServer = shared;
+      sharedSockets = sockets;
     }
   } catch (err) {
+    for (const socket of sockets || []) socket.destroy();
+    await Promise.all([
+      shared?.listening ? new Promise<void>((resolve) => shared!.close(() => resolve())) : Promise.resolve(),
+      manage?.close().catch(() => undefined),
+      created?.close().catch(() => undefined)
+    ]);
     proxy = undefined;
+    manageServer = undefined;
+    sharedServer = undefined;
+    sharedSockets = undefined;
     sharedClient = undefined;
     sharedInfo = undefined;
     remoteStatus = undefined;
@@ -588,15 +603,25 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
     void vscode.window.showErrorMessage(t('vscode.startFailed', { message: (err as Error).message }));
   }
   if (bar) syncStatusBar(bar);
-  treeProvider?.refresh();
   postCaptures();
   postStatus();
 }
 
 async function stopProxy(bar?: vscode.StatusBarItem): Promise<void> {
   if (!isRunning()) return;
+  stateGeneration += 1;
   if (sharedClient) {
     const info = sharedInfo;
+    // 自动发现的非配置端口 CLI（如 npm run dev）并非本扩展启动；直接 SIGTERM 会误杀用户进程。
+    if (info && info.owner === 'cli' && info.port !== proxyPort()) {
+      const action = t('vscode.stopSharedCliAction');
+      const choice = await vscode.window.showWarningMessage(
+        t('vscode.stopSharedCliConfirm', { port: info.port }),
+        { modal: true },
+        action
+      );
+      if (choice !== action) return;
+    }
     sharedClient = undefined;
     sharedInfo = undefined;
     remoteStatus = undefined;
@@ -612,19 +637,19 @@ async function stopProxy(bar?: vscode.StatusBarItem): Promise<void> {
     await closeLocalProxy();
   }
   if (bar) syncStatusBar(bar);
-  treeProvider?.refresh();
   postCaptures();
   postStatus();
 }
 
 async function handleStopControl(): Promise<void> {
   const control = await readStopControl();
-  if (!control || control.action !== 'stop' || control.pid !== process.pid || control.port !== runningPort()) return;
+  if (!control || control.action !== 'stop' || control.pid !== process.pid) return;
+  // 本地实例已关闭时也要清理属于自己的停止指令，避免残留文件反复触发。
+  if (proxy && control.port !== runningPort()) return;
   await removeStopControl(control.id);
   if (!proxy) return;
   await closeLocalProxy();
   if (statusBar) syncStatusBar(statusBar);
-  treeProvider?.refresh();
   postCaptures();
   postStatus();
 }
@@ -656,13 +681,13 @@ async function handleRulesChanged(file: string): Promise<void> {
   const stored = await readStoredRules();
   proxy.engine.setRules(stored.raw, stored.values);
   postRules();
-  treeProvider?.refresh();
 }
 
 /** 挂接到已运行实例：初始化共享状态并立即探活一次，拿到真实归属与规则信息。 */
 function attachShared(info: InstanceInfo): void {
+  stateGeneration += 1;
   sharedInfo = info;
-  sharedClient = new LocalClient(info.port);
+  sharedClient = new LocalClient(info.port, info.manageToken);
   remoteStatus = undefined;
   sharedRulesFile = info.rulesFile || '';
   sharedFailures = 0;
@@ -670,16 +695,72 @@ function attachShared(info: InstanceInfo): void {
   startCapturePolling();
   void probeShared();
   if (statusBar) syncStatusBar(statusBar);
-  treeProvider?.refresh();
   postCaptures();
   postStatus();
 }
 
+/** 探测本机 jProxy 实例：优先插件配置端口，再回退实例锁与 CLI 配置端口，兼容 dev/CLI 自定义端口。 */
 async function detectExistingInstance(): Promise<void> {
   if (isRunning()) return;
-  const resolution = await resolveInstance(proxyPort());
-  if (resolution.kind !== 'self') return;
-  attachShared(resolution.info);
+  if (detectInFlight) return detectInFlight;
+  const generation = stateGeneration;
+  const fresh = (): boolean => generation === stateGeneration && !isRunning();
+  detectInFlight = (async () => {
+    const ports = new Set<number>([proxyPort()]);
+    const info = await readInstance();
+    if (!fresh()) return;
+    if (info && info.port > 0) ports.add(info.port);
+    try {
+      const configPort = (await loadConfig()).port;
+      if (configPort > 0) ports.add(configPort);
+    } catch {
+      /* 配置文件缺失时忽略 */
+    }
+    for (const port of ports) {
+      if (!fresh()) return;
+      const status = await probePort(port);
+      if (!fresh()) return;
+      if (!status.jproxy) continue;
+      // /api/status 已证明实例存活，自报身份优先于可能过期的实例锁。
+      const pid = status.info?.pid || status.pid || info?.pid || 0;
+      if (!pid) continue;
+      const attachedInfo: InstanceInfo = status.info
+        ? {
+            ...status.info,
+            startedAt: info && info.pid === status.info.pid && info.port === port ? info.startedAt : 0
+          }
+        : info && info.port === port && info.pid === pid
+          ? info
+          : {
+              pid,
+              port,
+              owner: info?.owner === 'vscode' ? 'vscode' : 'cli',
+              startedAt: info?.startedAt || 0,
+              app: info?.app,
+              host: info?.host,
+              workspace: info?.workspace,
+              rulesFile: info?.rulesFile
+            };
+      attachShared(attachedInfo);
+      return;
+    }
+  })().finally(() => {
+    detectInFlight = undefined;
+  });
+  return detectInFlight;
+}
+
+/** 定期发现其他窗口/CLI 启动或停止的实例，保证多窗口状态一致。 */
+function startInstanceDetection(): void {
+  if (detectTimer) return;
+  detectTimer = setInterval(() => {
+    if (!isRunning()) void detectExistingInstance();
+  }, 2000);
+}
+
+function stopInstanceDetection(): void {
+  if (detectTimer) clearInterval(detectTimer);
+  detectTimer = undefined;
 }
 
 function pluginPayload() {
@@ -692,39 +773,66 @@ function pluginPayload() {
   }));
 }
 
-async function showInstallCaHint(): Promise<void> {
+async function showInstallCaHint(): Promise<unknown> {
   const paths = await ensureCA(defaultCADir());
-  const channel = vscode.window.createOutputChannel('jProxy CA');
-  channel.appendLine(CertificateManager.installHint(paths));
-  channel.show();
+  const result = await installCaCert(paths);
+  caOutput ||= vscode.window.createOutputChannel('jProxy CA');
+  caOutput.appendLine(`${result.message}\n当前系统命令：${result.command}\n\n${CertificateManager.installHint(paths)}`);
+  caOutput.show();
+  void vscode.window.showInformationMessage(result.message);
+  return result;
+}
+
+async function getCaInfo(): Promise<unknown> {
+  const paths = await ensureCA(defaultCADir());
+  const cert = await fsp.readFile(paths.cert, 'utf8');
+  return {
+    cert,
+    path: paths.cert,
+    platform: process.platform,
+    command: caInstallCommand(paths),
+    trusted: await isCaTrusted(paths)
+  };
 }
 
 /** 复用 CLI 实例时把 UI 操作转发给管理 API（LocalClient 只覆盖已有只读/规则接口）。 */
-async function remoteAction(route: string, body: unknown): Promise<void> {
+async function remoteAction(route: string, body: unknown): Promise<unknown> {
   const client = sharedClient;
   if (!client) throw new Error('no shared instance');
   const payload = JSON.stringify(body);
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<unknown>((resolve, reject) => {
     const req = http.request(
       {
         host: '127.0.0.1',
         port: client.port,
         path: route,
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
+        headers: {
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(payload)),
+          ...(sharedInfo?.manageToken ? { 'x-jproxy-token': sharedInfo.manageToken } : {})
+        }
       },
       (res) => {
         const chunks: Buffer[] = [];
         res.on('data', (chunk: Buffer) => chunks.push(chunk));
         res.on('end', () => {
-          if ((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300) return resolve();
+          const text = Buffer.concat(chunks).toString('utf8');
+          if ((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300) {
+            try {
+              return resolve(text ? JSON.parse(text) : undefined);
+            } catch {
+              return resolve(undefined);
+            }
+          }
           let message = '';
           try {
-            message = (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { message?: string }).message || '';
+            message = (JSON.parse(text) as { message?: string }).message || '';
           } catch {
             /* 非 JSON 响应忽略 */
           }
           reject(new Error(message || `local jProxy returned ${res.statusCode}`));
+          return;
         });
       }
     );
@@ -732,6 +840,44 @@ async function remoteAction(route: string, body: unknown): Promise<void> {
     req.once('error', reject);
     req.write(payload);
     req.end();
+  });
+}
+
+/** 复用 CLI 实例时读取管理 API 的 GET 接口 */
+async function remoteGet(route: string): Promise<unknown> {
+  const client = sharedClient;
+  if (!client) throw new Error('no shared instance');
+  return new Promise<unknown>((resolve, reject) => {
+    const req = http.get(
+      {
+        host: '127.0.0.1',
+        port: client.port,
+        path: route,
+        ...(sharedInfo?.manageToken ? { headers: { 'x-jproxy-token': sharedInfo.manageToken } } : {})
+      },
+      (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        if ((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300) {
+          try {
+            return resolve(text ? JSON.parse(text) : undefined);
+          } catch {
+            return resolve(undefined);
+          }
+        }
+        let message = '';
+        try {
+          message = (JSON.parse(text) as { message?: string }).message || '';
+        } catch {
+          /* 非 JSON 响应忽略 */
+        }
+        reject(new Error(message || `local jProxy returned ${res.statusCode}`));
+      });
+    });
+    req.setTimeout(2000, () => req.destroy(new Error('local jProxy request timed out')));
+    req.once('error', reject);
   });
 }
 
@@ -760,13 +906,11 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
       return client.getCapture(request.id2);
     case 'deleteCapture': {
       const result = await client.deleteCapture(request.id2);
-      treeProvider?.refresh();
       postCaptures();
       return result ?? { ok: true };
     }
     case 'clearCaptures': {
       const result = await client.clearCaptures();
-      treeProvider?.refresh();
       postCaptures();
       return result ?? { ok: true };
     }
@@ -778,8 +922,16 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
       await stopProxy(statusBar);
       return statusPayload();
     case 'installCa':
-      await showInstallCaHint();
-      return { ok: true };
+      return remoteAction('/api/ca/install', {});
+    case 'getCaInfo':
+      return remoteGet('/api/ca');
+    case 'setMitm': {
+      const result = await remoteAction('/api/mitm', { enabled: request.enabled });
+      // 远端 MITM 状态先同步到 remoteStatus，再推送，避免界面继续显示旧值。
+      await probeShared();
+      postStatus();
+      return result ?? { ok: true };
+    }
     case 'setSystemProxy':
       await remoteAction('/api/system-proxy', { address: request.address });
       return { ok: true };
@@ -839,6 +991,10 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       const ctx = captures.get(request.id2);
       if (!ctx) throw new Error('capture not found');
       const { values } = await currentRules();
+      const [reqDecoded, resDecoded] = await Promise.all([
+        decodeCaptureBodyAsync(ctx.reqBody, ctx.reqHeaders),
+        decodeCaptureBodyAsync(ctx.resBody, ctx.resHeaders)
+      ]);
       return {
         id: ctx.id,
         startedAt: ctx.startedAt,
@@ -855,10 +1011,18 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
         upstreamProxy: ctx.upstreamProxy,
         timing: ctx.timing,
         error: ctx.error,
-        reqHeaders: ctx.reqHeaders,
-        resHeaders: ctx.resHeaders,
-        reqBody: ctx.reqBody ? ctx.reqBody.subarray(0, 256 * 1024).toString('utf8') : '',
-        resBody: ctx.resBody ? ctx.resBody.subarray(0, 256 * 1024).toString('utf8') : '',
+        reqHeaders: reqDecoded.headers,
+        resHeaders: resDecoded.headers,
+        reqBody: reqDecoded.text,
+        resBody: resDecoded.text,
+        reqBase64: reqDecoded.base64,
+        resBase64: resDecoded.base64,
+        reqBinary: reqDecoded.isBinary,
+        resBinary: resDecoded.isBinary,
+        ...(reqDecoded.truncated ? { reqTruncated: true } : {}),
+        ...(resDecoded.truncated ? { resTruncated: true } : {}),
+        ...(reqDecoded.encoding ? { reqEncoding: reqDecoded.encoding } : {}),
+        ...(resDecoded.encoding ? { resEncoding: resDecoded.encoding } : {}),
         reqBodySize: ctx.reqBody?.length ?? 0,
         resBodySize: ctx.resBody?.length ?? 0,
         matchedRules: ctx.matchedRules.map((rule) => ({
@@ -873,16 +1037,14 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
     }
     case 'deleteCapture':
       captures.remove(request.id2);
-      treeProvider?.refresh();
       postCaptures();
       return { ok: true };
     case 'clearCaptures':
       captures.clear();
-      treeProvider?.refresh();
       postCaptures();
       return { ok: true };
     case 'exportHar':
-      return toHar(
+      return toHarAsync(
         request.ids?.length ? captures.pick(request.ids) : captures.filter(request.query, 500, request.rule),
         undefined,
         !!request.ids?.length
@@ -894,8 +1056,15 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       await stopProxy(statusBar);
       return statusPayload();
     case 'installCa':
-      await showInstallCaHint();
-      return { ok: true };
+      return showInstallCaHint();
+    case 'getCaInfo':
+      return getCaInfo();
+    case 'setMitm': {
+      await proxy?.setMitm(request.enabled);
+      await vscode.workspace.getConfiguration('jproxy').update('mitm', request.enabled, vscode.ConfigurationTarget.Global);
+      postStatus();
+      return statusPayload();
+    }
     case 'setSystemProxy':
       // VSCode 没有设置系统代理的宿主 API；复用 CLI 实例时走上面的管理 API。
       // 抛出提示让界面展示错误 toast，避免误报「已设置」。
@@ -938,8 +1107,11 @@ function showDashboard(context: vscode.ExtensionContext, nav?: NavigateRequest):
   if (panel) {
     panel.reveal();
     post({ kind: 'push', type: 'theme', mode: hostThemeMode() }); // 面板隐藏期间可能已切换工具主题
-    postCaptures();
-    postStatus();
+    void (async () => {
+      await detectExistingInstance(); // 面板隐藏期间其他窗口/CLI 可能已启动代理
+      postCaptures();
+      postStatus();
+    })();
     if (nav) postNavigate(nav);
     return;
   }
@@ -955,6 +1127,7 @@ function showDashboard(context: vscode.ExtensionContext, nav?: NavigateRequest):
       if ('kind' in message) {
         if (message.kind === 'ready') {
           webviewReady = true;
+          await detectExistingInstance();
           postCaptures();
           postStatus();
           flushNavigation();
@@ -998,8 +1171,7 @@ export function activate(context: vscode.ExtensionContext): void {
   statusBar.show();
 
   treeProvider = new CaptureTreeProvider();
-  const tree = vscode.window.createTreeView('jproxy.captures', { treeDataProvider: treeProvider });
-  context.subscriptions.push(tree);
+  context.subscriptions.push(vscode.window.createTreeView('jproxy.dashboard', { treeDataProvider: treeProvider }));
 
   // 路径必须先于 watcher / 面板 / 实例探测初始化，否则会短暂监听旧的工作区默认路径。
   void (async () => {
@@ -1009,6 +1181,7 @@ export function activate(context: vscode.ExtensionContext): void {
     void detectExistingInstance();
   })();
   unwatchControl = watchRulesFile(controlPath(), () => void handleStopControl());
+  startInstanceDetection();
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('jproxy.rulesFile')) {
@@ -1039,7 +1212,15 @@ export function activate(context: vscode.ExtensionContext): void {
       const document = await vscode.workspace.openTextDocument(file);
       await vscode.window.showTextDocument(document);
     }],
-    ['jproxy.installCa', () => showInstallCaHint()]
+    ['jproxy.installCa', async () => {
+      const action = t('vscode.installCaConfirmAction');
+      const choice = await vscode.window.showWarningMessage(
+        t('vscode.installCaConfirm', { path: defaultCADir() }),
+        { modal: true },
+        action
+      );
+      if (choice === action) await showInstallCaHint();
+    }]
   ];
   for (const [id, handler] of commands) {
     context.subscriptions.push(vscode.commands.registerCommand(id, handler));
@@ -1049,6 +1230,9 @@ export function activate(context: vscode.ExtensionContext): void {
 export async function deactivate(): Promise<void> {
   unwatchRules?.();
   unwatchControl?.();
+  caOutput?.dispose();
+  caOutput = undefined;
+  stopInstanceDetection();
   stopCapturePolling();
   if (proxy) await closeLocalProxy();
   sharedClient = undefined;

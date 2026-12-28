@@ -7,6 +7,7 @@ const fs = require('fs');
 const ROOT = path.resolve(__dirname, '..');
 const watch = process.argv.includes('--watch');
 const production = process.argv.includes('--production');
+const consoleBundlePath = path.resolve(ROOT, 'dist/console.js');
 
 const alias = {
   '@jproxy/core': path.resolve(ROOT, 'src/index.ts'),
@@ -26,9 +27,19 @@ const base = {
   nodePaths: [path.join(__dirname, 'node_modules'), path.join(ROOT, 'node_modules')]
 };
 
+function readConsoleBundle() {
+  return fs.existsSync(consoleBundlePath) ? fs.readFileSync(consoleBundlePath, 'utf8') : '';
+}
+
 async function main() {
-  const ext = await esbuild.context({
+  let consoleBundle = readConsoleBundle();
+  if (!consoleBundle) {
+    console.warn('[esbuild] dist/console.js 缺失，浏览器控制台页面将不可用；请先运行 npm run build');
+  }
+
+  const makeExtContext = () => esbuild.context({
     ...base,
+    define: { __JPROXY_CONSOLE_BUNDLE__: JSON.stringify(consoleBundle), 'import.meta.url': '""' },
     entryPoints: [path.join(__dirname, 'src/extension.ts')],
     outfile: path.join(__dirname, 'dist/extension.js'),
     external: ['vscode'],
@@ -36,6 +47,7 @@ async function main() {
     platform: 'node',
     target: 'node16'
   });
+  let ext = await makeExtContext();
   const web = await esbuild.context({
     ...base,
     entryPoints: [path.join(__dirname, 'src/webview/main.ts')],
@@ -46,6 +58,44 @@ async function main() {
   });
   if (watch) {
     await Promise.all([ext.watch(), web.watch()]);
+    // 根项目 npm run build 会重建 dist/console.js；watch 模式下须重新注入，否则扩展内浏览器页面仍是旧 bundle。
+    const distDir = path.dirname(consoleBundlePath);
+    let debounce;
+    let retryTimer;
+    let dirWatcher;
+    let bundleRefresh = Promise.resolve();
+    const refreshBundle = () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => {
+        bundleRefresh = bundleRefresh.then(async () => {
+          const next = readConsoleBundle();
+          if (next === consoleBundle) return;
+          consoleBundle = next;
+          const previous = ext;
+          ext = await makeExtContext();
+          await ext.watch();
+          await previous.dispose();
+          console.log('[esbuild] dist/console.js 已更新，重新注入控制台页面');
+        }).catch((err) => console.error('[esbuild] console bundle refresh failed:', err));
+      }, 200);
+    };
+    // rollup 构建前会先删除 dist 目录，watcher 失效时自动重新挂载。
+    const armWatcher = () => {
+      clearTimeout(retryTimer);
+      try {
+        dirWatcher = fs.watch(distDir, () => {
+          if (!fs.existsSync(distDir)) {
+            dirWatcher.close();
+            retryTimer = setTimeout(armWatcher, 300);
+            return;
+          }
+          refreshBundle();
+        });
+      } catch {
+        retryTimer = setTimeout(armWatcher, 300);
+      }
+    };
+    armWatcher();
     console.log('[esbuild] watching… 按 F5 启动扩展开发宿主；改代码后在宿主窗口按 Cmd/Ctrl+R 刷新。');
     console.log('[esbuild] ready');
     return;

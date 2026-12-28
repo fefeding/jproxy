@@ -2,7 +2,7 @@ import { mountConsole } from '@jproxy/core/ui/console-app';
 import { consoleStyles, editorStyles } from '@jproxy/core/ui/styles';
 import { getLocale, subscribeLocale, t } from '@jproxy/core/ui/i18n';
 import { setHostTheme } from '@jproxy/core/ui/theme';
-import type { CaptureDetail, CaptureSummary, ConsoleTransport, OperatorRef, PluginInfo, RuleOption } from '@jproxy/core/ui/console-app';
+import type { CaInfo, CaInstallResult, CaptureDetail, CaptureSummary, ConsoleTransport, OperatorRef, PluginInfo, RuleOption } from '@jproxy/core/ui/console-app';
 import type { RuleValidation } from '@jproxy/core';
 import type { HostMessage, HostRequest, WebviewMessage } from '../protocol';
 
@@ -97,12 +97,16 @@ type ResultOf<M extends HostRequest['method']> = M extends 'getStatus'
                   : M extends 'exportHar'
                     ? string
                     : M extends 'installCa'
-                      ? void
-                      : M extends 'setSystemProxy'
-                        ? void
-                        : M extends 'setCapturePaused'
+                      ? CaInstallResult
+                      : M extends 'getCaInfo'
+                        ? CaInfo
+                        : M extends 'setMitm'
                           ? void
-                          : unknown;
+                          : M extends 'setSystemProxy'
+                            ? void
+                            : M extends 'setCapturePaused'
+                              ? void
+                              : unknown;
 
 function call<M extends HostRequest['method']>(request: ArgsOf<M>): Promise<ResultOf<M>> {
   const id = nextId++;
@@ -120,6 +124,8 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       window.dispatchEvent(new CustomEvent('jproxy:navigate', {
         detail: { view: message.view, captureId: message.captureId }
       }));
+    } else if (message.type === 'captures') {
+      window.dispatchEvent(new CustomEvent('jproxy:captures'));
     } else if (message.type === 'rules') {
       window.dispatchEvent(new CustomEvent('jproxy:rules', {
         detail: { raw: message.raw, values: message.values, validation: message.validation }
@@ -132,7 +138,8 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
           h2Port: message.h2Port,
           owner: message.owner,
           shared: message.shared,
-          capturesPaused: message.capturesPaused
+          capturesPaused: message.capturesPaused,
+          mitm: message.mitm
         }
       }));
     } else if (message.type === 'theme') {
@@ -177,7 +184,11 @@ const transport: ConsoleTransport = {
   setCapturePaused: async (paused) => {
     await call({ method: 'setCapturePaused', paused });
   },
-  installCa: () => call({ method: 'installCa' })
+  getCaInfo: () => call({ method: 'getCaInfo' }),
+  installCa: () => call({ method: 'installCa' }),
+  setMitm: async (enabled) => {
+    await call({ method: 'setMitm', enabled });
+  }
 };
 
 const root = document.getElementById('root')!;

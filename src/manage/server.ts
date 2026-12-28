@@ -5,28 +5,38 @@
  * @module manage/server
  */
 
+import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { caInstallCommand, defaultCADir, ensureCA, installCaCert, isCaTrusted } from '../cert/ca';
 import type { ProxyHandle, ProxyRule } from '../types';
 import type { RuleEngine } from '../rules/engine';
 import type { CaptureStore } from '../core/capture-store';
 import { captureToSummary } from '../core/capture-store';
+import { decodeCaptureBodyAsync } from '../core/capture-body';
 import { getPlugins } from '../plugin/index';
 import { PRODUCT_NAME } from '../core/constants';
 import { getOperatorReference, testPattern, validateRules } from '../rules';
-import { toHar, getVersion } from '../core/har';
-import { consoleHtml } from './console';
+import { toHarAsync, getVersion } from '../core/har';
+import { consoleHtml, FAVICON_SVG } from './console';
 
 export interface ManageServerOptions {
   port: number;
   host?: string;
+  caDir?: string;
   engine: RuleEngine;
   captures: CaptureStore;
   onRulesChanged?: (raw: string, values: Record<string, string>) => void | Promise<void>;
   getStatus?: () => Record<string, unknown>;
-  /** 供 UI 控制系统代理等外部动作 */
+  /** 要求管理 API 携带本地令牌与 loopback Host（CLI / VS Code 入口启用，库调用默认兼容） */
+  requireToken?: boolean;
+  manageToken?: string;
+  /** 供 UI 控制系统代理、HTTPS MITM 等外部动作 */
   actions?: {
     setSystemProxy?: (address: string | null) => Promise<void>;
+    setMitm?: (enabled: boolean) => Promise<void> | void;
+    getMitm?: () => boolean;
   };
 }
 
@@ -42,6 +52,21 @@ function isSameOrigin(req: IncomingMessage): boolean {
   } catch {
     return false;
   }
+}
+
+/** 防御 DNS rebinding：管理端 Host 必须是 loopback 地址，不接受外部域名 */
+function isLoopbackHost(host: string): boolean {
+  try {
+    const hostname = new URL(`http://${host}`).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function tokenMatches(provided: string | undefined, expected: string): boolean {
+  if (!provided || provided.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
 }
 
 function sendJson(res: ServerResponse, status: number, data: unknown): void {
@@ -106,14 +131,21 @@ export class ManageServer implements ProxyHandle {
   private readonly eventTimers = new Map<ServerResponse, ReturnType<typeof setInterval>>();
   private unsubscribeCaptures?: () => void;
   private port = 0;
+  private readonly manageToken: string;
 
   constructor(options: ManageServerOptions) {
     this.options = options;
+    this.manageToken = options.manageToken || crypto.randomBytes(16).toString('hex');
     this.server = http.createServer((req, res) => void this.handle(req, res));
     // SSE 只复用管理服务器的现有 listener（共享端口时由代理侧做 loopback 限制），不另开监听端口。
     this.unsubscribeCaptures = options.captures.subscribe((event) => {
       this.broadcast('captures', { type: 'captures', total: event.total, paused: event.paused, change: event.type });
     });
+  }
+
+  /** 供宿主写入 instance.json，供同机客户端调用管理 API */
+  get token(): string {
+    return this.manageToken;
   }
 
   /** 向已连接的控制台推送轻量事件；无连接时为空操作。 */
@@ -205,18 +237,32 @@ export class ManageServer implements ProxyHandle {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const { pathname, searchParams } = url;
     try {
+      if (this.options.requireToken && !isLoopbackHost(req.headers.host || '')) {
+        return sendJson(res, 403, { message: 'management requires a loopback Host' });
+      }
       // 无 Origin 的 curl / Node 客户端沿用既有行为；带跨站 Origin 的写请求一律拒绝（CSRF 防护）
       if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method || '') && !isSameOrigin(req)) {
         return sendJson(res, 403, { message: 'cross-origin management requests are not allowed' });
       }
+      if (this.options.requireToken && pathname.startsWith('/api/') && pathname !== '/api/status') {
+        const headerToken = typeof req.headers['x-jproxy-token'] === 'string' ? req.headers['x-jproxy-token'] : undefined;
+        if (!tokenMatches(headerToken || searchParams.get('token') || undefined, this.manageToken)) {
+          return sendJson(res, 403, { message: 'invalid management token' });
+        }
+      }
       if (req.method === 'OPTIONS') return sendJson(res, 204, {});
       if (pathname === '/favicon.ico' && req.method === 'GET') {
-        res.writeHead(204, { 'cache-control': 'public, max-age=86400' });
-        res.end();
+        const body = Buffer.from(FAVICON_SVG, 'utf8');
+        res.writeHead(200, {
+          'content-type': 'image/svg+xml',
+          'content-length': String(body.length),
+          'cache-control': 'public, max-age=86400'
+        });
+        res.end(body);
         return;
       }
       if ((pathname === '/' || pathname === '/index.html') && req.method === 'GET') {
-        const body = Buffer.from(consoleHtml(), 'utf8');
+        const body = Buffer.from(consoleHtml(this.options.requireToken ? this.manageToken : ''), 'utf8');
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'content-length': String(body.length),
@@ -234,6 +280,8 @@ export class ManageServer implements ProxyHandle {
           capturesPaused: this.options.captures.isPaused,
           rules: this.options.engine.getRuleSet().rules.length,
           operators: this.extraOperators(),
+          mitm: this.options.actions?.getMitm?.() ?? false,
+          platform: process.platform,
           ...(this.options.getStatus?.() || {})
         });
       }
@@ -358,8 +406,12 @@ export class ManageServer implements ProxyHandle {
           return sendJson(res, 200, { ok: true });
         }
         if (req.method === 'GET') {
-          if (captureMatch[2] === 'har') return sendJson(res, 200, JSON.parse(toHar([ctx])));
+          if (captureMatch[2] === 'har') return sendJson(res, 200, JSON.parse(await toHarAsync([ctx])));
           const set = this.options.engine.getRuleSet();
+          const [request, response] = await Promise.all([
+            decodeCaptureBodyAsync(ctx.reqBody, ctx.reqHeaders),
+            decodeCaptureBodyAsync(ctx.resBody, ctx.resHeaders)
+          ]);
           return sendJson(res, 200, {
             id: ctx.id,
             startedAt: ctx.startedAt,
@@ -379,10 +431,18 @@ export class ManageServer implements ProxyHandle {
             upstreamProxy: ctx.upstreamProxy,
             timing: ctx.timing,
             error: ctx.error,
-            reqHeaders: ctx.reqHeaders,
-            resHeaders: ctx.resHeaders,
-            reqBody: ctx.reqBody ? ctx.reqBody.subarray(0, 256 * 1024).toString('utf8') : '',
-            resBody: ctx.resBody ? ctx.resBody.subarray(0, 256 * 1024).toString('utf8') : '',
+            reqHeaders: request.headers,
+            resHeaders: response.headers,
+            reqBody: request.text,
+            resBody: response.text,
+            reqBase64: request.base64,
+            resBase64: response.base64,
+            reqBinary: request.isBinary,
+            resBinary: response.isBinary,
+            ...(request.truncated ? { reqTruncated: true } : {}),
+            ...(response.truncated ? { resTruncated: true } : {}),
+            ...(request.encoding ? { reqEncoding: request.encoding } : {}),
+            ...(response.encoding ? { resEncoding: response.encoding } : {}),
             reqBodySize: ctx.reqBody?.length ?? 0,
             resBodySize: ctx.resBody?.length ?? 0,
             matchedRules: ctx.matchedRules.map((rule) => ({
@@ -399,13 +459,54 @@ export class ManageServer implements ProxyHandle {
         }
       }
 
+      if (pathname === '/api/ca' && req.method === 'GET') {
+        const paths = await ensureCA(this.options.caDir || defaultCADir());
+        const cert = await fsp.readFile(paths.cert, 'utf8');
+        return sendJson(res, 200, {
+          cert,
+          path: paths.cert,
+          platform: process.platform,
+          command: caInstallCommand(paths),
+          trusted: await isCaTrusted(paths)
+        });
+      }
+
+      if (pathname === '/api/ca/cert' && req.method === 'GET') {
+        const paths = await ensureCA(this.options.caDir || defaultCADir());
+        const cert = await fsp.readFile(paths.cert, 'utf8');
+        const body = Buffer.from(cert, 'utf8');
+        res.writeHead(200, {
+          'content-type': 'application/x-pem-file; charset=utf-8',
+          'content-disposition': 'attachment; filename="jproxy-ca.cert.pem"',
+          'content-length': String(body.length),
+          'cache-control': 'no-store'
+        });
+        res.end(body);
+        return;
+      }
+
+      if (pathname === '/api/ca/install' && req.method === 'POST') {
+        const paths = await ensureCA(this.options.caDir || defaultCADir());
+        return sendJson(res, 200, await installCaCert(paths));
+      }
+
+      if (pathname === '/api/mitm' && req.method === 'POST') {
+        if (!this.options.actions?.setMitm) {
+          return sendJson(res, 501, { message: '当前运行方式不支持切换 MITM' });
+        }
+        const body = JSON.parse(await readBody(req)) as { enabled?: unknown };
+        if (typeof body.enabled !== 'boolean') return sendJson(res, 400, { message: 'enabled must be a boolean' });
+        await this.options.actions.setMitm(body.enabled);
+        return sendJson(res, 200, { ok: true, mitm: this.options.actions.getMitm?.() ?? body.enabled });
+      }
+
       if (pathname === '/api/export' && req.method === 'GET') {
         const query = searchParams.get('q') || '';
         const rule = searchParams.get('rule') || undefined;
         const ids = (searchParams.get('ids') || '').split(',').filter(Boolean);
         const list = ids.length ? this.options.captures.pick(ids) : this.options.captures.filter(query, 500, rule);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-        return sendDownload(res, `jproxy-${stamp}.har`, toHar(list, undefined, ids.length > 0));
+        return sendDownload(res, `jproxy-${stamp}.har`, await toHarAsync(list, undefined, ids.length > 0));
       }
 
       if (pathname === '/api/system-proxy' && req.method === 'POST') {

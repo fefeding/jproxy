@@ -23,6 +23,8 @@ export interface InstanceInfo {
   workspace?: string;
   /** 实例实际使用的规则文件路径，复用方据此展示与监听 */
   rulesFile?: string;
+  /** 管理 API 写操作的本地令牌；仅存于用户目录的 instance.json，不通过 /api/status 暴露 */
+  manageToken?: string;
 }
 
 export function localInstanceIdentity(owner: InstanceOwner, extra: Partial<InstanceInfo> = {}): Pick<InstanceInfo, 'owner' | 'app' | 'host' | 'workspace'> {
@@ -39,6 +41,8 @@ export interface PortStatus {
   jproxy: boolean;
   product?: string;
   pid?: number;
+  /** /api/status 自报的实例身份；比磁盘上的实例锁更及时可靠 */
+  info?: InstanceInfo;
 }
 
 export type InstanceResolution =
@@ -155,17 +159,52 @@ function getJson(port: number, route: string, timeoutMs = 800): Promise<Record<s
   });
 }
 
+function statusIdentity(status: Record<string, unknown> | undefined, port: number): InstanceInfo | undefined {
+  const pid = typeof status?.pid === 'number' && status.pid > 0 ? status.pid : undefined;
+  const owner = status?.owner === 'cli' || status?.owner === 'vscode' ? status.owner : undefined;
+  if (!pid || !owner || !isProcessAlive(pid)) return undefined;
+  return {
+    pid,
+    port,
+    owner,
+    startedAt: 0,
+    app: typeof status?.app === 'string' ? status.app : undefined,
+    host: typeof status?.host === 'string' ? status.host : undefined,
+    workspace: typeof status?.workspace === 'string' ? status.workspace : undefined,
+    rulesFile: typeof status?.rulesFile === 'string' ? status.rulesFile : undefined
+  };
+}
+
 export async function probePort(port: number): Promise<PortStatus> {
   if (!port || !(await canConnect(port))) return { open: false, jproxy: false };
   const status = await getJson(port, '/api/status');
   const product = typeof status?.product === 'string' ? status.product : undefined;
   const pid = typeof status?.pid === 'number' && status.pid > 0 ? status.pid : undefined;
+  const jproxy = !!status && (product === PRODUCT_NAME || 'captures' in status);
   return {
     open: true,
-    jproxy: !!status && (product === PRODUCT_NAME || 'captures' in status),
+    jproxy,
     product,
-    pid
+    pid,
+    info: jproxy ? statusIdentity(status, port) : undefined
   };
+}
+
+/** 仅当磁盘锁仍与已读到的过期锁一致时才替换，避免覆盖并发 acquireInstance 创建的新实例 */
+async function repairStaleInstance(stale: InstanceInfo | undefined, next: InstanceInfo): Promise<void> {
+  await fsp.mkdir(configDir(), { recursive: true });
+  const target = instancePath();
+  const payload = JSON.stringify(next, null, 2);
+  try {
+    await fsp.writeFile(target, payload, { encoding: 'utf8', flag: 'wx' });
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+  }
+  const current = await readInstance();
+  if (JSON.stringify(current) !== JSON.stringify(stale)) return;
+  await fsp.unlink(target).catch(() => undefined);
+  await fsp.writeFile(target, payload, { encoding: 'utf8', flag: 'wx' }).catch(() => undefined);
 }
 
 export async function resolveInstance(port: number): Promise<InstanceResolution> {
@@ -177,10 +216,25 @@ export async function resolveInstance(port: number): Promise<InstanceResolution>
     return { kind: 'free', port };
   }
 
-  if (status.jproxy && info && info.port === port && isProcessAlive(info.pid)) {
-    return { kind: 'self', info, status };
+  if (status.jproxy) {
+    // /api/status 是端口上正在服务的实例自报的身份，能改正在 Windows 上 isProcessAlive 误判
+    // 或旧进程异常退出遗留的过期实例锁；只有旧版没有自报身份时才回退到磁盘锁。
+    const remote = status.info;
+    const lockValid = !!info && info.port === port && isProcessAlive(info.pid);
+    if (remote) {
+      const sameLock = lockValid && info.pid === remote.pid;
+      const effective: InstanceInfo = {
+        ...remote,
+        startedAt: sameLock ? info.startedAt : 0,
+        // 管理令牌只来自磁盘锁（本地文件），绝不采信 /api/status 自报内容
+        ...(sameLock && info.manageToken ? { manageToken: info.manageToken } : {})
+      };
+      if (!sameLock) await repairStaleInstance(info, effective);
+      return { kind: 'self', info: effective, status };
+    }
+    if (lockValid) return { kind: 'self', info, status };
+    return { kind: 'foreign-jproxy', port, info, status };
   }
-  if (status.jproxy) return { kind: 'foreign-jproxy', port, info, status };
   return { kind: 'foreign', port, status };
 }
 
@@ -198,9 +252,12 @@ export function describeInstanceResolution(resolution: InstanceResolution): stri
     return `${PRODUCT_NAME} 已在运行：${describeOwner(resolution.info)}，端口 ${resolution.info.port}`;
   }
   if (resolution.kind === 'foreign-jproxy') {
-    // 实例文件仍在但记录端口不一致（或异常）：把已知归属显示出来，便于用户定位。
+    // 实例文件仍在但记录端口不一致（或归属已过期）：把已知归属显示出来，便于用户定位。
     if (resolution.info) {
-      return `${PRODUCT_NAME} 已在运行：${describeOwner(resolution.info)}，端口 ${resolution.info.port}（与请求端口 ${resolution.port} 不一致）`;
+      const mismatch = resolution.info.port !== resolution.port
+        ? `（与请求端口 ${resolution.port} 不一致）`
+        : '（实例归属信息已过期）';
+      return `${PRODUCT_NAME} 已在运行：${describeOwner(resolution.info)}，端口 ${resolution.info.port}${mismatch}`;
     }
     return `端口 ${resolution.port} 已被 ${PRODUCT_NAME} 实例占用，但未找到可识别的实例归属文件`;
   }

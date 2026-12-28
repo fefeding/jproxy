@@ -4,6 +4,8 @@
  * @module cert/ca
  */
 
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import forge from 'node-forge';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -11,7 +13,11 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
+import { promisify } from 'node:util';
 import { DEFAULT_CA_DIR_NAME } from '../core/constants';
+
+const execFileAsync = promisify(execFile);
+const EXEC_OPTIONS = { timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true } as const;
 
 export interface CAPaths {
   dir: string;
@@ -94,6 +100,145 @@ export async function ensureCA(dir = defaultCADir()): Promise<CAPaths> {
   return paths;
 }
 
+export interface CaInstallResult {
+  ok: boolean;
+  platform: NodeJS.Platform;
+  certPath: string;
+  command: string;
+  message: string;
+  manual: boolean;
+  trusted: boolean;
+}
+
+function certSha1(pem: string): string {
+  const body = pem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+  return crypto.createHash('sha1').update(Buffer.from(body, 'base64')).digest('hex').toUpperCase();
+}
+
+/** 检查当前 CA 是否已被系统（用户级或系统级）信任；用于避免重启后误报「需要重新安装」 */
+export async function isCaTrusted(paths: CAPaths, platform: NodeJS.Platform = process.platform): Promise<boolean> {
+  let hash: string;
+  try {
+    hash = certSha1(await fsp.readFile(paths.cert, 'utf8'));
+  } catch {
+    return false;
+  }
+  if (platform === 'win32') {
+    for (const args of [['-user', '-store', 'ROOT', hash], ['-store', 'ROOT', hash]]) {
+      try {
+        const { stdout } = await execFileAsync('certutil', args, EXEC_OPTIONS);
+        if (stdout.toUpperCase().includes(hash)) return true;
+      } catch {
+        /* 继续检查系统级存储 */
+      }
+    }
+    return false;
+  }
+  if (platform === 'darwin') {
+    for (const keychain of [
+      path.join(os.homedir(), 'Library/Keychains/login.keychain-db'),
+      '/Library/Keychains/System.keychain'
+    ]) {
+      try {
+        const { stdout } = await execFileAsync('security', ['find-certificate', '-a', '-Z', '-c', 'jproxy Root CA', keychain], EXEC_OPTIONS);
+        if (stdout.toUpperCase().includes(hash)) return true;
+      } catch {
+        /* 继续检查下一个钥匙串 */
+      }
+    }
+    return false;
+  }
+  try {
+    return certSha1(await fsp.readFile('/usr/local/share/ca-certificates/jproxy.crt', 'utf8')) === hash;
+  } catch {
+    return false;
+  }
+}
+
+/** 简单 shell 参数转义，避免 --ca-dir 中的特殊字符破坏复制执行的命令 */
+function shellQuote(value: string, platform: NodeJS.Platform): string {
+  if (platform === 'win32') {
+    return `"${value.replace(/%/g, '%%').replace(/"/g, '\\"')}"`;
+  }
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** 当前系统信任 jProxy CA 的命令；Windows/macOS 无需管理员权限 */
+export function caInstallCommand(paths: CAPaths, platform: NodeJS.Platform = process.platform): string {
+  const cert = shellQuote(paths.cert, platform);
+  switch (platform) {
+    case 'win32':
+      return `certutil -user -addstore -f "ROOT" ${cert}`;
+    case 'darwin':
+      return `security add-trusted-cert -d -r trustRoot -k ${shellQuote(path.join(os.homedir(), 'Library/Keychains/login.keychain-db'), platform)} ${cert}`;
+    default:
+      return `sudo cp ${cert} /usr/local/share/ca-certificates/jproxy.crt && sudo update-ca-certificates`;
+  }
+}
+
+/** 尝试一键信任 CA；不支持静默安装的系统返回明确命令供用户手动执行 */
+export async function installCaCert(
+  paths: CAPaths,
+  platform: NodeJS.Platform = process.platform
+): Promise<CaInstallResult> {
+  const base = { platform, certPath: paths.cert, command: caInstallCommand(paths, platform) };
+  if (platform === 'win32') {
+    try {
+      await execFileAsync('certutil', ['-user', '-addstore', '-f', 'ROOT', paths.cert], EXEC_OPTIONS);
+      return {
+        ...base,
+        ok: true,
+        manual: false,
+        trusted: await isCaTrusted(paths, platform),
+        message: 'jProxy 根证书已安装到当前用户的受信任根证书颁发机构，请重新发起 HTTPS 请求'
+      };
+    } catch (err) {
+      return {
+        ...base,
+        ok: false,
+        manual: true,
+        trusted: await isCaTrusted(paths, platform),
+        message: `自动安装失败：${(err as Error).message}。请复制下方命令手动执行。`
+      };
+    }
+  }
+  if (platform === 'darwin') {
+    try {
+      await execFileAsync('security', [
+        'add-trusted-cert',
+        '-d',
+        '-r',
+        'trustRoot',
+        '-k',
+        path.join(os.homedir(), 'Library/Keychains/login.keychain-db'),
+        paths.cert
+      ], EXEC_OPTIONS);
+      return {
+        ...base,
+        ok: true,
+        manual: false,
+        trusted: await isCaTrusted(paths, platform),
+        message: 'jProxy 根证书已添加到登录钥匙串并设为受信任，请重新发起 HTTPS 请求'
+      };
+    } catch (err) {
+      return {
+        ...base,
+        ok: false,
+        manual: true,
+        trusted: await isCaTrusted(paths, platform),
+        message: `自动安装失败：${(err as Error).message}。请复制下方命令手动执行。`
+      };
+    }
+  }
+  return {
+    ...base,
+    ok: false,
+    manual: true,
+    trusted: await isCaTrusted(paths, platform),
+    message: 'Linux 需要管理员权限，请复制下方命令在终端执行，或下载证书后手动导入'
+  };
+}
+
 /** 证书管理器：加载 CA，按需为域名签发叶子证书并缓存 TLS SecureContext */
 export class CertificateManager {
   private readonly caKey: forge.pki.rsa.PrivateKey;
@@ -149,9 +294,10 @@ export class CertificateManager {
   /** 供管理界面展示安装说明 */
   static installHint(paths: CAPaths): string {
     return [
-      'macOS:  sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ' + paths.cert,
-      'Windows: certutil -addstore -f "ROOT" ' + paths.cert,
-      'Linux:   sudo cp ' + paths.cert + ' /usr/local/share/ca-certificates/jproxy.crt && sudo update-ca-certificates',
+      `当前系统：${caInstallCommand(paths)}`,
+      'macOS（系统级）：sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ' + paths.cert,
+      'Windows（系统级）：certutil -addstore -f "ROOT" ' + paths.cert,
+      'Linux：sudo cp ' + paths.cert + ' /usr/local/share/ca-certificates/jproxy.crt && sudo update-ca-certificates',
       `CA 文件：${paths.cert}`
     ].join('\n');
   }

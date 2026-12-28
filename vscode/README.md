@@ -23,8 +23,8 @@ Requires VS Code 1.75+ or a compatible editor.
 
 1. Open the Command Palette (`Cmd/Ctrl+Shift+P`) and run **jProxy: Start Proxy**.
 2. Set your browser or system proxy to `http://127.0.0.1:9981` for both HTTP and HTTPS.
-3. Browse as usual. Requests appear in the jProxy view in the activity bar.
-4. Run **jProxy: Show Dashboard** to inspect captures, edit rules and check validation results.
+3. Browse as usual. Requests appear in the captures list of the jProxy dashboard.
+4. Run **jProxy: Show Dashboard** (or click the jProxy status bar item) to inspect captures, edit rules and check validation results.
 5. To inspect decrypted HTTPS traffic, run **jProxy: Show CA Install Instructions**, trust the CA, then restart the proxy.
 
 The status bar item shows whether the proxy is running and opens the dashboard when clicked.
