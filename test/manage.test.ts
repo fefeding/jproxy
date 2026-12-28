@@ -456,7 +456,9 @@ describe('共享监听端到端', () => {
   it('访问管理站点自身的请求不进入抓包列表', async () => {
     const before = captures.size;
     const favicon = await fetch(`http://127.0.0.1:${sharedPort}/favicon.ico`);
-    expect(favicon.status).toBe(204);
+    expect(favicon.status).toBe(200);
+    expect(favicon.headers.get('content-type')).toContain('image/svg+xml');
+    expect(await favicon.text()).toContain('<svg');
 
     const api = await requestViaProxy(sharedPort, `http://127.0.0.1:${sharedPort}/api/status`);
     expect(api.status).toBe(200);

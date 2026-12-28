@@ -293,11 +293,17 @@ describe('getVersion 在 CJS bundle 中可加载', () => {
     // dist/../package.json (the library version) exactly like the shipped bundle does;
     // a synthetic path would only exercise the FALLBACK_VERSION branch.
     const fakeDistDir = new URL('../dist', import.meta.url).pathname;
+    // 未打包的 har.cjs 会 require('./capture-body')；此用例只验证模块顶层求值不依赖 import.meta，
+    // 因此给新增的同源文件提供最小桩件即可，无需加载 TS 源码或 dist 产物。
+    const requireFromHar = ((id: string) =>
+      id === './capture-body'
+        ? { decodeCaptureBody: () => undefined, decodeCaptureBodyAsync: async () => undefined }
+        : requireFromTest(id)) as NodeRequire;
     expect(() =>
       vm.runInNewContext(code, {
         module,
         exports: module.exports,
-        require: requireFromTest,
+        require: requireFromHar,
         __filename: `${fakeDistDir}jproxy.cjs`,
         __dirname: fakeDistDir,
         process,
