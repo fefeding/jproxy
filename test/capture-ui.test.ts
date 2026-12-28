@@ -1,9 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import zlib from 'node:zlib';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
   decodeCaptureBody,
   decodeCaptureBodyAsync
 } from '../src/core/capture-body';
+import { caInstallCommand, ensureCA, installCaCert, isCaTrusted } from '../src/cert/ca';
+import { CaptureStore } from '../src/core/capture-store';
+import { ManageServer } from '../src/manage/server';
+import { ForwardProxy } from '../src/proxy/forward';
+import { isManageRequest } from '../src/cli';
 import { formatCode } from '../src/ui/format';
 import { detectLanguage, escapeHtml, highlightCode } from '../src/ui/highlight';
 
@@ -139,5 +148,84 @@ describe('highlight', () => {
     expect(highlightCode('<!-- c --><div class="x">a</div>', 'html')).toContain('hl-tag');
     expect(highlightCode('// c\nconst x = 1;', 'js')).toContain('hl-keyword');
     expect(highlightCode('<script>alert(1)</script>', 'text')).toBe('&lt;script&gt;alert(1)&lt;/script&gt;');
+  });
+});
+
+describe('CA trust helpers', () => {
+  it('builds platform-specific install commands with quoted paths', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'jproxy-ca-test-'));
+    const paths = await ensureCA(dir);
+    try {
+      expect(caInstallCommand(paths, 'win32')).toContain('certutil -user -addstore -f "ROOT"');
+      expect(caInstallCommand(paths, 'darwin')).toContain('security add-trusted-cert');
+      expect(caInstallCommand(paths, 'linux')).toContain('update-ca-certificates');
+      expect(await isCaTrusted(paths, 'linux')).toBe(false);
+      expect(await isCaTrusted({ ...paths, cert: path.join(dir, 'missing.pem') }, 'linux')).toBe(false);
+      const manual = await installCaCert(paths, 'linux');
+      expect(manual.ok).toBe(false);
+      expect(manual.manual).toBe(true);
+      expect(manual.command).toContain('update-ca-certificates');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('management token & loopback Host guard', () => {
+  it('requires local token and loopback Host for management APIs', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'jproxy-manage-test-'));
+    const token = 'test-token-123';
+    const captures = new CaptureStore();
+    const proxy = new ForwardProxy({ port: 0, host: '127.0.0.1', caDir: path.join(dir, 'ca'), mitm: false });
+    await proxy.init();
+    const manage = new ManageServer({
+      port: 0,
+      host: '127.0.0.1',
+      caDir: path.join(dir, 'ca'),
+      requireToken: true,
+      manageToken: token,
+      engine: proxy.engine,
+      captures,
+      actions: { setMitm: async (enabled) => proxy.setMitm(enabled), getMitm: () => proxy.isMitmEnabled }
+    });
+    const server = http.createServer();
+    let port = 0;
+    const sockets = proxy.attach(server, (req, res) => void manage.handle(req, res), (req) => isManageRequest(req, port));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as { port: number }).port;
+    proxy.setListeningPort(port);
+    manage.setListeningPort(port);
+    const request = (route: string, options: http.RequestOptions = {}): Promise<{ status: number; body: string }> =>
+      new Promise((resolve, reject) => {
+        const { body: payload, ...requestOptions } = options as http.RequestOptions & { body?: string };
+        const req = http.request({ host: '127.0.0.1', port, path: route, ...requestOptions }, (res) => {
+          let body = '';
+          res.on('data', (chunk) => (body += chunk));
+          res.on('end', () => resolve({ status: res.statusCode || 0, body }));
+        });
+        req.on('error', reject);
+        req.end(payload);
+      });
+    try {
+      expect((await request('/api/status')).status).toBe(200);
+      expect((await request('/api/captures')).status).toBe(403);
+      expect((await request('/api/captures', { headers: { host: 'evil.example', 'x-jproxy-token': token } })).status).toBe(403);
+      expect((await request('/api/captures', { headers: { 'x-jproxy-token': token } })).status).toBe(200);
+      expect((await request('/api/mitm', { method: 'POST', body: '{"enabled":true}' })).status).toBe(403);
+      const enabled = await request('/api/mitm', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-jproxy-token': token },
+        body: '{"enabled":true}'
+      });
+      expect(enabled.status).toBe(200);
+      expect(JSON.parse(enabled.body).mitm).toBe(true);
+      expect(JSON.parse((await request('/api/status')).body).mitm).toBe(true);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await manage.close();
+      await proxy.close();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
   });
 });
