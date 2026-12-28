@@ -9,7 +9,8 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'json', 'html'],
       include: ['src/**/*.ts'],
-      exclude: ['**/*.test.ts', '**/*.spec.ts', '**/*.config.*'],
+      // console-app.ts 是 DOM 事件接线层，node 环境下不做单元测试（纯逻辑已拆到 capture-filter/format/highlight 等模块）
+      exclude: ['**/*.test.ts', '**/*.spec.ts', '**/*.config.*', 'src/ui/console-app.ts'],
       thresholds: {
         statements: 64,
         lines: 64,
