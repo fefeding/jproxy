@@ -2,7 +2,7 @@
   "name": "vscode-jproxy",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "publisher": "fefeding",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -23,6 +23,15 @@
   "engines": {
     "vscode": "^1.75.0"
   },
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:jproxy.showDashboard",
+    "onCommand:jproxy.startProxy",
+    "onCommand:jproxy.stopProxy",
+    "onCommand:jproxy.restartProxy",
+    "onCommand:jproxy.openRules",
+    "onCommand:jproxy.installCa"
+  ],
   "categories": [
     "Debuggers",
     "Testing",
@@ -100,17 +109,17 @@
       "view/title": [
         {
           "command": "jproxy.showDashboard",
-          "when": "view == jproxy.captures",
+          "when": "view == jproxy.dashboard",
           "group": "navigation@0"
         },
         {
           "command": "jproxy.startProxy",
-          "when": "view == jproxy.captures",
+          "when": "view == jproxy.dashboard",
           "group": "navigation@1"
         },
         {
           "command": "jproxy.stopProxy",
-          "when": "view == jproxy.captures",
+          "when": "view == jproxy.dashboard",
           "group": "navigation@2"
         }
       ]
@@ -127,8 +136,8 @@
     "views": {
       "jproxy": [
         {
-          "id": "jproxy.captures",
-          "name": "%view.captures%"
+          "id": "jproxy.dashboard",
+          "name": "%view.dashboard%"
         }
       ]
     }
