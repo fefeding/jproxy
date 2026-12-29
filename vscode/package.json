@@ -2,7 +2,7 @@
   "name": "vscode-jproxy",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "publisher": "fefeding",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -30,7 +30,10 @@
     "onCommand:jproxy.stopProxy",
     "onCommand:jproxy.restartProxy",
     "onCommand:jproxy.openRules",
-    "onCommand:jproxy.installCa"
+    "onCommand:jproxy.installCa",
+    "onCommand:jproxy.analyzeToAi",
+    "onCommand:jproxy.exportHar",
+    "onCommand:jproxy.copyMcpConfig"
   ],
   "categories": [
     "Debuggers",
@@ -103,6 +106,18 @@
       {
         "command": "jproxy.installCa",
         "title": "%command.installCa%"
+      },
+      {
+        "command": "jproxy.analyzeToAi",
+        "title": "%command.analyzeToAi%"
+      },
+      {
+        "command": "jproxy.exportHar",
+        "title": "%command.exportHar%"
+      },
+      {
+        "command": "jproxy.copyMcpConfig",
+        "title": "%command.copyMcpConfig%"
       }
     ],
     "menus": {
