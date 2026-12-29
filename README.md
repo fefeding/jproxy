@@ -38,9 +38,15 @@ jproxy proxy 127.0.0.1:9981   # set the system proxy (0 disables it; macOS/Windo
 jproxy rule list              # list/add/enable/disable/delete/edit rules
 jproxy status
 jproxy stop
+jproxy captures --q api.example.com --limit 50   # list captures from the running instance
+jproxy analyze                                   # aggregate traffic report (redacted by default)
+jproxy export --out ./traffic.har --redact        # export a redacted HAR
+jproxy mcp                                        # start the stdio MCP server
 ```
 
 Open <http://127.0.0.1:9981/> to edit rules and inspect captures. The proxy and console share one listener; management routes are loopback-only and return 403 for LAN clients.
+
+If `9981` is occupied by another process, the CLI and editor extensions share one deterministic fallback sequence (default `9981~10080`) and converge on the same free port automatically. The actual port appears in the startup log, status bar, and `jproxy status`; point your system/browser proxy to that port. An existing jProxy instance on any candidate port is reused instead of starting a second listener.
 
 ## npm module
 
@@ -181,6 +187,18 @@ npm run type-check && npm run package
 ```
 
 The webview is a **single-file IIFE with inline scripts**; no ESM or dynamic `import()`, to avoid CSP compatibility issues in VS Code and its forks.
+
+Extra command palette entries: **Send Capture Analysis to AI Chat**, **Export Captures as HAR** (optional redaction), and **Copy MCP Configuration**.
+
+## AI / MCP integration
+
+Add [`mcp.json`](./mcp.json) to your AI tool (or run `jProxy: Copy MCP Configuration` in VS Code):
+
+```json
+{ "mcpServers": { "jproxy": { "command": "npx", "args": ["-y", "@fefeding/jproxy", "mcp"] } } }
+```
+
+`jproxy mcp` discovers the running instance from `~/.jproxy/instance.json` and exposes 13 tools (status, captures, detail, analysis, HAR export, rules read/validate/test/update, operators, pause/clear, CA) plus 5 resources including `jproxy://api-docs`. AI-facing tools redact sensitive headers, query parameters and body fields by default; destructive tools require `confirm: true`. See [API.md](./API.md) for the full local management API.
 
 ## Development
 

@@ -37,8 +37,10 @@ import {
   readInstance,
   releaseInstance,
   requestInstanceStop,
-  resolveInstance
+  resolveStartPort,
+  isPortInUseError
 } from './core/instance';
+import type { InstanceInfo } from './core/instance';
 import { CaptureStore, isManagementCapture } from './core/capture-store';
 import { getVersion } from './core/har';
 import { defaultCADir, ensureCA, CertificateManager } from './cert/ca';
@@ -50,6 +52,8 @@ import { Socks5Server } from './proxy/socks5';
 import { ManageServer } from './manage/server';
 import { DEFAULT_PROXY_PORT, PRODUCT_NAME } from './core/constants';
 import { isManagementAuthority } from './core/util';
+import { JProxyApiClient } from './ai/client';
+import { runMcpServer } from './ai/mcp';
 
 export { getVersion };
 
@@ -163,7 +167,7 @@ export function parseFlags(args: string[]): CliFlags {
   return flags;
 }
 
-function withOverrides(config: JProxyConfig, flags: CliFlags): JProxyConfig {
+export function withOverrides(config: JProxyConfig, flags: CliFlags): JProxyConfig {
   return {
     ...config,
     port: flags.port ?? config.port,
@@ -517,21 +521,44 @@ function waitForStopSignal(): Promise<void> {
 
 async function start(flags: CliFlags): Promise<void> {
   const config = withOverrides(await loadConfig(), flags);
-  const resolution = await resolveInstance(config.port);
-  // 已有 jProxy 实例（如 VS Code 扩展启动）时直接复用其控制台与抓包，不再报错退出
-  if (resolution.kind === 'self') {
-    const url = `http://127.0.0.1:${resolution.info.port}/`;
-    console.log(`${PRODUCT_NAME} already running: ${describeInstanceResolution(resolution)}`);
-    console.log(`${PRODUCT_NAME} console: ${url}`);
-    if (flags.open) openConsolePage(url);
-    if (!flags.daemon) {
-      console.log(`${PRODUCT_NAME} attached (Ctrl+C to exit; the running instance is untouched)`);
-      await waitForStopSignal();
+  let scanPort = config.port;
+  for (;;) {
+    const resolution = await resolveStartPort(scanPort);
+    if (resolution.existing) {
+      await reuseExistingInstance(resolution.existing, flags);
+      return;
     }
-    return;
+    const port = resolution.port;
+    try {
+      const reused = await startOnPort(flags, config, port);
+      if (reused) await reuseExistingInstance(reused, flags);
+      return;
+    } catch (err) {
+      // 端口在探测与监听之间被抢占：重新探测该端口，若是另一个 jProxy 实例则复用，否则继续后移。
+      if (!isPortInUseError(err) || port === 0 || port >= 65535) throw err;
+      const next = await resolveStartPort(port);
+      if (next.existing) {
+        await reuseExistingInstance(next.existing, flags);
+        return;
+      }
+      scanPort = next.port > port ? next.port : port + 1;
+    }
   }
-  if (resolution.kind !== 'free') throw new Error(describeInstanceResolution(resolution));
+}
 
+async function reuseExistingInstance(info: InstanceInfo, flags: CliFlags): Promise<void> {
+  const url = `http://127.0.0.1:${info.port}/`;
+  console.log(`${PRODUCT_NAME} already running: ${describeInstanceResolution({ kind: 'self', info, status: { open: true, jproxy: true } })}`);
+  console.log(`${PRODUCT_NAME} console: ${url}`);
+  if (flags.open) openConsolePage(url);
+  if (!flags.daemon) {
+    console.log(`${PRODUCT_NAME} attached (Ctrl+C to exit; the running instance is untouched)`);
+    await waitForStopSignal();
+  }
+}
+
+/** 返回已存在的实例信息表示并发启动下被复用；返回 undefined 表示本进程成功启动。 */
+async function startOnPort(flags: CliFlags, config: JProxyConfig, port: number): Promise<InstanceInfo | undefined> {
   if (flags.daemon) {
     if (!process.argv[1]) throw new Error('cannot locate CLI entry for daemon mode');
     const child = spawn(process.execPath, [process.argv[1], ...daemonArgs(flags)], {
@@ -551,10 +578,11 @@ async function start(flags: CliFlags): Promise<void> {
       );
     }
     console.log(`${PRODUCT_NAME} started in background, pid=${pid}`);
-    if (flags.open) openConsolePage(`http://127.0.0.1:${config.port}/`);
+    const daemonInfo = await readInstance();
+    if (flags.open) openConsolePage(`http://127.0.0.1:${daemonInfo?.port || config.port}/`);
     return;
   }
-  if (flags.managePort !== undefined && flags.managePort !== config.port) {
+  if (flags.managePort !== undefined && flags.managePort !== port) {
     console.log(
       `${PRODUCT_NAME} note: proxy and console share one port; --manage-port ${flags.managePort} is ignored`
     );
@@ -564,7 +592,7 @@ async function start(flags: CliFlags): Promise<void> {
   await initializeRules(paths);
   const stored = await loadRules(paths);
   const captures = new CaptureStore();
-  let capturePort = config.port;
+  let capturePort = port;
   const recordCapture = (ctx: RequestContext): void => {
     // 管理站点自身流量（如 favicon）不再进入抓包列表
     if (isManagementCapture(ctx, capturePort)) return;
@@ -574,12 +602,12 @@ async function start(flags: CliFlags): Promise<void> {
   const manageToken = crypto.randomBytes(16).toString('hex');
 
   const proxy = new ForwardProxy(
-    buildForwardProxyOptions(config, flags, stored.raw, stored.values, recordCapture, log)
+    buildForwardProxyOptions({ ...config, port }, flags, stored.raw, stored.values, recordCapture, log)
   );
   await proxy.init();
 
   const manageServer: ManageServer = new ManageServer({
-    port: config.port,
+    port,
     host: '127.0.0.1',
     caDir: flags.caDir || defaultCADir(),
     requireToken: true,
@@ -612,12 +640,17 @@ async function start(flags: CliFlags): Promise<void> {
     if (!isLoopbackAddress(req.socket.remoteAddress)) return denyManagement(req, res);
     void manageServer.handle(req, res);
   }, (req) => isManageRequest(req, capturePort));
-  await new Promise<void>((resolve, reject) => {
-    sharedServer.once('error', reject);
-    sharedServer.listen(config.port, flags.host || '0.0.0.0', resolve);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      sharedServer.once('error', reject);
+      sharedServer.listen(port, flags.host || '0.0.0.0', resolve);
+    });
+  } catch (err) {
+    await proxy.close().catch(() => undefined);
+    throw err;
+  }
   const address = sharedServer.address();
-  const sharedPort = typeof address === 'object' && address ? address.port : config.port;
+  const sharedPort = typeof address === 'object' && address ? address.port : port;
   capturePort = sharedPort;
   proxy.setListeningPort(sharedPort);
   manageServer.setListeningPort(sharedPort);
@@ -653,8 +686,13 @@ async function start(flags: CliFlags): Promise<void> {
     ...localInstanceIdentity('cli', { app: `${PRODUCT_NAME} CLI (${os.hostname()})` })
   });
   if (instance.pid !== process.pid) {
+    for (const socket of sharedSockets) socket.destroy();
     await new Promise<void>((resolve) => sharedServer.close(() => resolve()));
-    throw new Error(describeInstanceResolution({ kind: 'self', info: instance, status: { open: true, jproxy: true } }));
+    await proxy.close().catch(() => undefined);
+    return instance;
+  }
+  if (sharedPort !== config.port) {
+    console.log(`${PRODUCT_NAME} port ${config.port} is occupied; using ${sharedPort} instead`);
   }
   await writePid(process.pid);
   const unwatchRules = watchRulesFile([paths.rulesFile, paths.valuesFile], () => {
@@ -684,6 +722,7 @@ async function start(flags: CliFlags): Promise<void> {
   };
   process.once('SIGINT', () => void shutdown());
   process.once('SIGTERM', () => void shutdown());
+  return undefined;
 }
 
 async function stop(): Promise<void> {
@@ -945,6 +984,70 @@ async function ruleCommand(args: string[]): Promise<void> {
   }
 }
 
+export function optionValue(args: string[], name: string): string | undefined {
+  const prefix = `${name}=`;
+  const inline = args.find((arg) => arg.startsWith(prefix));
+  if (inline) return inline.slice(prefix.length);
+  const index = args.indexOf(name);
+  return index >= 0 && args[index + 1] && !args[index + 1].startsWith('--') ? args[index + 1] : undefined;
+}
+
+export function hasFlag(args: string[], name: string): boolean {
+  return args.includes(name) || args.includes(`${name}=true`);
+}
+
+/** 从运行中的实例读取抓包摘要（无需源码或手工管理 API） */
+async function capturesCommand(args: string[]): Promise<void> {
+  const limit = Number(optionValue(args, '--limit') || 50);
+  const { total, items } = await new JProxyApiClient().getCaptures({
+    q: optionValue(args, '--q'),
+    rule: optionValue(args, '--rule'),
+    limit: Number.isFinite(limit) && limit > 0 ? Math.min(500, limit) : 50
+  });
+  if (hasFlag(args, '--json')) {
+    console.log(JSON.stringify({ total, items }, null, 2));
+    return;
+  }
+  console.log(`共 ${total} 条抓包，显示 ${items.length} 条：`);
+  for (const item of items) {
+    console.log(
+      `${(item.method || '').padEnd(7)} ${String(item.statusCode || '').padEnd(4)} ` +
+      `${String(item.timing?.duration || 0).padStart(6)}ms  ${item.host || ''}${item.path || ''}`
+    );
+  }
+}
+
+/** 聚合分析当前抓包，输出 Markdown 或 JSON 供用户/AI 直接消费 */
+async function analyzeCommand(args: string[]): Promise<void> {
+  const limit = Number(optionValue(args, '--limit') || 500);
+  const topN = Number(optionValue(args, '--top') || 10);
+  const { analysis, markdown } = await new JProxyApiClient().analyze({
+    q: optionValue(args, '--q'),
+    rule: optionValue(args, '--rule'),
+    limit: Number.isFinite(limit) && limit > 0 ? Math.min(500, limit) : 500,
+    topN: Number.isFinite(topN) && topN > 0 ? topN : 10,
+    redact: !hasFlag(args, '--no-redact')
+  });
+  console.log(optionValue(args, '--format') === 'json' ? JSON.stringify(analysis, null, 2) : markdown);
+}
+
+/** 导出 HAR；--redact 开启敏感字段脱敏 */
+async function exportCommand(args: string[]): Promise<void> {
+  const ids = optionValue(args, '--ids')?.split(',').filter(Boolean);
+  const redact = hasFlag(args, '--redact');
+  const har = await new JProxyApiClient().exportHar({
+    q: optionValue(args, '--q'),
+    rule: optionValue(args, '--rule'),
+    ids,
+    redact
+  });
+  const output = optionValue(args, '--out')
+    || path.join(process.cwd(), `jproxy-${new Date().toISOString().replace(/[:.]/g, '-')}.har`);
+  await fsp.writeFile(output, har, 'utf8');
+  const entries = (JSON.parse(har) as { log?: { entries?: unknown[] } }).log?.entries?.length || 0;
+  console.log(`已导出 ${entries} 条请求到 ${output}${redact ? '（已脱敏）' : ''}`);
+}
+
 function help(): void {
   console.log(`${PRODUCT_NAME} - rule-driven network debugger
 
@@ -968,6 +1071,13 @@ Usage:
   jproxy rule enable|disable <id-or-pattern>
   jproxy rule delete <id-or-pattern>
   jproxy rule edit                  使用 $EDITOR / $VISUAL 编辑规则并校验
+  jproxy captures [--q ...] [--rule ...] [--limit 50] [--json]
+                                    查看运行中实例的抓包摘要
+  jproxy analyze [--format markdown|json] [--q ...] [--redact|--no-redact]
+                                    聚合分析抓包（默认脱敏，适合交给 AI）
+  jproxy export [--out file.har] [--q ...] [--ids id1,id2] [--redact]
+                                    导出 HAR（--redact 脱敏 Cookie/Token 等）
+  jproxy mcp                        以 stdio 启动 MCP server，供 AI 助手直接调用
   jproxy help
 `);
 }
@@ -995,6 +1105,14 @@ export async function runCLI(argv: string[]): Promise<void> {
       return systemProxy(rest.find((arg) => !arg.startsWith('--')));
     case 'rule':
       return ruleCommand(rest);
+    case 'captures':
+      return capturesCommand(rest);
+    case 'analyze':
+      return analyzeCommand(rest);
+    case 'export':
+      return exportCommand(rest);
+    case 'mcp':
+      return runMcpServer();
     case 'help':
     case undefined:
       return help();

@@ -12,6 +12,9 @@
   "command.showDashboard": "jProxy: Show Dashboard",
   "command.openRules": "jProxy: Open Rules File",
   "command.installCa": "jProxy: Show CA Install Instructions",
+  "command.analyzeToAi": "jProxy: Send Capture Analysis to AI Chat",
+  "command.exportHar": "jProxy: Export Captures as HAR",
+  "command.copyMcpConfig": "jProxy: Copy MCP Configuration",
   "viewContainer.title": "jProxy",
   "view.dashboard": "jProxy"
 }

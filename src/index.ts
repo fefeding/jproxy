@@ -36,6 +36,11 @@ export {
   releaseInstance,
   probePort,
   resolveInstance,
+  candidatePorts,
+  resolveStartPort,
+  isPortInUseError,
+  instanceInfoFromStatus,
+  PORT_FALLBACK_ATTEMPTS,
   describeInstanceResolution,
   localInstanceIdentity,
   writeStopControl,
@@ -43,7 +48,7 @@ export {
   removeStopControl,
   requestInstanceStop
 } from './core/instance';
-export type { InstanceInfo, InstanceOwner, InstanceResolution, PortStatus, StopControl } from './core/instance';
+export type { InstanceInfo, InstanceOwner, InstanceResolution, InstancePortResolution, PortStatus, StopControl } from './core/instance';
 export { CaptureStore, captureToJson, captureToSummary, isManagementCapture } from './core/capture-store';
 export { decodeCaptureBody, decodeCaptureBodyAsync } from './core/capture-body';
 export type { CaptureJson, CaptureSummary } from './core/capture-store';
@@ -82,3 +87,39 @@ export type { ManageServerOptions } from './manage/server';
 
 export { runCLI } from './cli';
 export { isLoopbackAddress, isManageRequest, denyManagement } from './cli';
+
+/** AI 与自动化接入：脱敏、聚合分析、本地 API 客户端与 MCP server */
+export {
+  REDACTED,
+  SENSITIVE_HEADERS,
+  SENSITIVE_QUERY_KEYS,
+  SENSITIVE_BODY_KEYS,
+  redactUrl,
+  redactHeaders,
+  redactJsonValue,
+  redactInlineSecrets,
+  redactBodyText,
+  redactCaptureDetail,
+  redactHar
+} from './ai/redact';
+export { analyzeCaptures, formatAnalysisMarkdown } from './ai/analyze';
+export type {
+  CaptureLike,
+  AnalyzeOptions,
+  HostStat,
+  DuplicateStat,
+  TopCapture,
+  RuleMatchStat,
+  CaptureAnalysis
+} from './ai/analyze';
+export { JProxyApiClient, JProxyApiError } from './ai/client';
+export type { JProxyClientOptions, CapturesQuery, ExportHarQuery } from './ai/client';
+export {
+  MCP_PROTOCOL_VERSION,
+  MCP_TOOLS,
+  MCP_RESOURCES,
+  API_DOCS_MARKDOWN,
+  createMcpHandler,
+  runMcpServer
+} from './ai/mcp';
+export type { McpServerOptions } from './ai/mcp';

@@ -20,7 +20,8 @@
 | 规则改写操作符 | 已实现 | 22 个内置操作符，可插拔注册自定义操作符 |
 | 抓包 / 管理界面 | 已实现 | Web 控制台：规则编辑、抓包多维过滤、多格式导出、暂停、SSE 实时推送、系统代理与插件面板 |
 | npm 模块 | 已实现 | ESM/CJS + `.d.ts` 多入口 |
-| VS Code 插件 | 已实现 | 启停代理、抓包树、规则编辑、仪表盘与端口配置 |
+| VS Code 插件 | 已实现 | 启停代理、抓包树、规则编辑、仪表盘、AI 分析注入与端口配置 |
+| 管理 API / AI 接入 | 已实现 | 本地管理 API、聚合分析、脱敏导出、零依赖 MCP server 与 CLI 查询命令 |
 | 健壮性 | 已实现 | 连接/响应超时、中断响应处理、上游代理 Basic 认证、IPv6 支持 |
 | HTTP/2 Extended CONNECT (RFC8441) | 规划中 | h2c 与 ALPN h2 已实现，Extended CONNECT 尚未实现 |
 | Weinre / Console / Composer 内置工具 | 规划中 | 可通过 `script://` 插件钩子扩展 |
@@ -38,9 +39,15 @@ jproxy proxy 127.0.0.1:9981   # 设置系统代理（0 关闭；macOS/Windows/GN
 jproxy rule list              # 另支持 add/enable/disable/delete/edit
 jproxy status
 jproxy stop
+jproxy captures --q api.example.com --limit 50   # 查看运行中实例的抓包摘要
+jproxy analyze                                   # 聚合分析（默认脱敏，可直接交给 AI）
+jproxy export --out ./traffic.har --redact        # 导出脱敏 HAR
+jproxy mcp                                        # 以 stdio 启动 MCP server
 ```
 
 打开控制台 <http://127.0.0.1:9981/> 可在线编辑规则、查看抓包。代理与控制台共用同一端口；管理端仅限本机访问，局域网访问管理路径返回 403。
+
+如果 `9981` 已被其他进程占用，CLI 与编辑器扩展会按同一条确定性序列向后探测空闲端口（默认 `9981~10080`），并自动收敛到同一个新端口；启动日志、状态栏与 `jproxy status` 会显示实际端口，系统/浏览器代理请指向该端口。若目标端口上已有 jProxy 实例，则直接复用，不重复监听。
 
 ## npm 模块用法
 
@@ -181,6 +188,21 @@ npm run type-check && npm run package
 ```
 
 Webview 采用**单文件 IIFE + 内联 script**，不使用 ESM / 动态 import，避免 VS Code 及 fork 的 CSP 兼容问题。
+
+插件额外提供命令面板入口：**发送抓包分析到 AI 对话**（脱敏后用 `chat-bridge` 注入 CodeBuddy / Cursor / VS Code 等对话框）、**导出抓包为 HAR**（可选脱敏）、**复制 MCP 配置**。
+
+## AI 与 MCP 接入
+
+无需阅读源码即可让 AI 助手分析抓包：
+
+1. 在 AI 工具的 `mcp.json` 中加入（示例见 [`mcp.json`](./mcp.json)，或在 VS Code 运行 `jProxy: 复制 MCP 配置`）：
+   ```json
+   { "mcpServers": { "jproxy": { "command": "npx", "args": ["-y", "@fefeding/jproxy", "mcp"] } } }
+   ```
+2. `jproxy mcp` 自动读取 `~/.jproxy/instance.json` 中的端口与本地令牌，通过 stdio 暴露 13 个工具（状态、抓包/详情、聚合分析、HAR 导出、规则读写/校验/测试、操作符、暂停/清空、CA）与 5 个资源（含内嵌 `jproxy://api-docs`）。
+3. 所有面向 AI 的工具默认脱敏 Cookie、Authorization、token、newticket、uid 等敏感字段；`jproxy_rules_update` 与 `jproxy_clear_captures` 需显式 `confirm: true`。
+
+完整管理 API 端点、鉴权、字段与脱敏策略见 [`API.md`](./API.md)。
 
 ## 开发
 

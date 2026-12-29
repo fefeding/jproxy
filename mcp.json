@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "jproxy": {
+      "command": "npx",
+      "args": ["-y", "@fefeding/jproxy", "mcp"]
+    }
+  }
+}

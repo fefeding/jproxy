@@ -12,6 +12,9 @@
   "command.showDashboard": "jProxy: 打开控制台",
   "command.openRules": "jProxy: 打开规则文件",
   "command.installCa": "jProxy: 查看 CA 安装说明",
+  "command.analyzeToAi": "jProxy: 发送抓包分析到 AI 对话",
+  "command.exportHar": "jProxy: 导出抓包为 HAR",
+  "command.copyMcpConfig": "jProxy: 复制 MCP 配置",
   "viewContainer.title": "jProxy",
   "view.dashboard": "jProxy"
 }

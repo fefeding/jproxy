@@ -27,7 +27,8 @@ import {
   acquireInstance,
   atomicWriteFile,
   controlPath,
-  describeInstanceResolution,
+  instanceInfoFromStatus,
+  isPortInUseError,
   localInstanceIdentity,
   loadConfig,
   probePort,
@@ -36,18 +37,19 @@ import {
   releaseInstance,
   removeStopControl,
   requestInstanceStop,
-  resolveInstance,
+  resolveStartPort,
   resolveRulesPaths,
   initializeRules,
   migrateLegacyRules,
   saveRules as saveRulesFile,
   watchRulesFile,
   ManageServer,
+  JProxyApiClient,
   denyManagement,
   isLoopbackAddress,
   isManageRequest
 } from '@jproxy/core';
-import type { CaptureSummary, InstanceInfo, RuleValidation, RulesPaths } from '@jproxy/core';
+import type { CaptureSummary, InstanceInfo, PortStatus, RuleValidation, RulesPaths } from '@jproxy/core';
 import type { RuleOption } from '@jproxy/core/ui/console-app';
 import { getLocale, setLocale, t } from '@jproxy/core/ui/i18n';
 import { themeBootstrapScript } from '@jproxy/core/ui/theme';
@@ -482,23 +484,26 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
   stateGeneration += 1; // 使启动前进行中的实例探测结果作废
   // 用户可能在 activate 的路径初始化完成前就点击启动，这里再确保一次。
   if (!localRulePaths) await initializeRulePaths();
-  const port = proxyPort();
+  const basePort = proxyPort();
   const folder = vscode.workspace.workspaceFolders?.[0];
   const identity = localInstanceIdentity('vscode', {
     app: (vscode.env as { appName?: string }).appName || 'VS Code',
     workspace: folder ? path.basename(folder.uri.fsPath) : undefined
   });
-  let created: ForwardProxy | undefined;
-  let manage: ManageServer | undefined;
-  let shared: http.Server | undefined;
-  let sockets: Set<Socket> | undefined;
-  try {
-    const resolution = await resolveInstance(port);
-    if (resolution.kind === 'self') {
-      attachShared(resolution.info);
-    } else if (resolution.kind !== 'free') {
-      throw new Error(describeInstanceResolution(resolution));
-    } else {
+  let scanPort = basePort;
+  for (;;) {
+    // 与 CLI 共用确定性回退序列，保证多窗口/CLI 收敛到同一个新端口。
+    const resolution = await resolveStartPort(scanPort);
+    if (resolution.existing) {
+      attachShared(resolution.existing);
+      break;
+    }
+    const port = resolution.port;
+    let created: ForwardProxy | undefined;
+    let manage: ManageServer | undefined;
+    let shared: http.Server | undefined;
+    let sockets: Set<Socket> | undefined;
+    try {
       const stored = await readStoredRules();
       const manageToken = crypto.randomBytes(16).toString('hex');
       const instance = await acquireInstance({
@@ -510,7 +515,8 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
         ...identity
       });
       if (instance.pid !== process.pid) {
-        throw new Error(describeInstanceResolution({ kind: 'self', info: instance, status: { open: true, jproxy: true } }));
+        attachShared(instance);
+        break;
       }
       const h2Port = configuredH2Port();
       created = new ForwardProxy({
@@ -567,10 +573,15 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
         },
         (req) => isManageRequest(req, port)
       );
-      await new Promise<void>((resolve, reject) => {
-        shared!.once('error', reject);
-        shared!.listen(port, '127.0.0.1', resolve);
-      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          shared!.once('error', reject);
+          shared!.listen(port, '127.0.0.1', resolve);
+        });
+      } catch (err) {
+        await created.close().catch(() => undefined);
+        throw err;
+      }
       const address = shared.address();
       const actualPort = typeof address === 'object' && address ? address.port : port;
       created.setListeningPort(actualPort);
@@ -580,27 +591,41 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
       manageServer = manage;
       sharedServer = shared;
       sharedSockets = sockets;
+      if (actualPort !== basePort) {
+        void vscode.window.showInformationMessage(t('vscode.portFallback', { requested: basePort, port: actualPort }));
+      }
+      break;
+    } catch (err) {
+      for (const socket of sockets || []) socket.destroy();
+      await Promise.all([
+        shared?.listening ? new Promise<void>((resolve) => shared!.close(() => resolve())) : Promise.resolve(),
+        manage?.close().catch(() => undefined),
+        created?.close().catch(() => undefined)
+      ]);
+      if (port > 0 && isPortInUseError(err)) {
+        const next = await resolveStartPort(port);
+        if (next.existing) {
+          attachShared(next.existing);
+          break;
+        }
+        scanPort = next.port > port ? next.port : port + 1;
+        continue;
+      }
+      proxy = undefined;
+      manageServer = undefined;
+      sharedServer = undefined;
+      sharedSockets = undefined;
+      sharedClient = undefined;
+      sharedInfo = undefined;
+      remoteStatus = undefined;
+      sharedRulesFile = '';
+      sharedFailures = 0;
+      stopCapturePolling();
+      setupRulesWatcher();
+      await releaseInstance(process.pid);
+      void vscode.window.showErrorMessage(t('vscode.startFailed', { message: (err as Error).message }));
+      break;
     }
-  } catch (err) {
-    for (const socket of sockets || []) socket.destroy();
-    await Promise.all([
-      shared?.listening ? new Promise<void>((resolve) => shared!.close(() => resolve())) : Promise.resolve(),
-      manage?.close().catch(() => undefined),
-      created?.close().catch(() => undefined)
-    ]);
-    proxy = undefined;
-    manageServer = undefined;
-    sharedServer = undefined;
-    sharedSockets = undefined;
-    sharedClient = undefined;
-    sharedInfo = undefined;
-    remoteStatus = undefined;
-    sharedRulesFile = '';
-    sharedFailures = 0;
-    stopCapturePolling();
-    setupRulesWatcher();
-    await releaseInstance(process.pid);
-    void vscode.window.showErrorMessage(t('vscode.startFailed', { message: (err as Error).message }));
   }
   if (bar) syncStatusBar(bar);
   postCaptures();
@@ -699,14 +724,24 @@ function attachShared(info: InstanceInfo): void {
   postStatus();
 }
 
-/** 探测本机 jProxy 实例：优先插件配置端口，再回退实例锁与 CLI 配置端口，兼容 dev/CLI 自定义端口。 */
+/** 探测本机 jProxy 实例：配置端口 → 实例锁/CLI 配置端口 → 统一回退序列，兼容 9981 被占用后自动换端口。 */
 async function detectExistingInstance(): Promise<void> {
   if (isRunning()) return;
   if (detectInFlight) return detectInFlight;
   const generation = stateGeneration;
   const fresh = (): boolean => generation === stateGeneration && !isRunning();
+  const tryAttach = async (port: number, status: PortStatus): Promise<boolean> => {
+    if (!status.jproxy) return false;
+    // /api/status 已证明实例存活；从磁盘锁补回管理令牌，避免共享模式 403。
+    const lock = await readInstance();
+    const info = instanceInfoFromStatus(port, status, lock);
+    if (!info) return false;
+    attachShared(info);
+    return true;
+  };
   detectInFlight = (async () => {
-    const ports = new Set<number>([proxyPort()]);
+    const configured = proxyPort();
+    const ports = new Set<number>([configured]);
     const info = await readInstance();
     if (!fresh()) return;
     if (info && info.port > 0) ports.add(info.port);
@@ -720,30 +755,12 @@ async function detectExistingInstance(): Promise<void> {
       if (!fresh()) return;
       const status = await probePort(port);
       if (!fresh()) return;
-      if (!status.jproxy) continue;
-      // /api/status 已证明实例存活，自报身份优先于可能过期的实例锁。
-      const pid = status.info?.pid || status.pid || info?.pid || 0;
-      if (!pid) continue;
-      const attachedInfo: InstanceInfo = status.info
-        ? {
-            ...status.info,
-            startedAt: info && info.pid === status.info.pid && info.port === port ? info.startedAt : 0
-          }
-        : info && info.port === port && info.pid === pid
-          ? info
-          : {
-              pid,
-              port,
-              owner: info?.owner === 'vscode' ? 'vscode' : 'cli',
-              startedAt: info?.startedAt || 0,
-              app: info?.app,
-              host: info?.host,
-              workspace: info?.workspace,
-              rulesFile: info?.rulesFile
-            };
-      attachShared(attachedInfo);
-      return;
+      if (await tryAttach(port, status)) return;
     }
+    // 9981 被其他进程占用时，实例会按与启动相同的确定性序列后移；遇到第一个空闲端口即停。
+    const fallback = await resolveStartPort(configured);
+    if (!fresh()) return;
+    if (fallback.existing) attachShared(fallback.existing);
   })().finally(() => {
     detectInFlight = undefined;
   });
@@ -1220,6 +1237,54 @@ export function activate(context: vscode.ExtensionContext): void {
         action
       );
       if (choice === action) await showInstallCaHint();
+    }],
+    ['jproxy.analyzeToAi', async () => {
+      try {
+        const client = new JProxyApiClient({ port: sharedInfo?.port, token: sharedInfo?.manageToken });
+        const { markdown } = await client.analyze({ redact: true });
+        await sendToAiChat(markdown);
+      } catch (err) {
+        void vscode.window.showErrorMessage(`jProxy: ${(err as Error).message}`);
+      }
+    }],
+    ['jproxy.exportHar', async () => {
+      const redactLabel = getLocale() === 'zh-CN' ? '脱敏导出（推荐）' : 'Export redacted (recommended)';
+      const fullLabel = getLocale() === 'zh-CN' ? '完整导出（含敏感字段）' : 'Export full (includes sensitive fields)';
+      const mode = await vscode.window.showQuickPick([redactLabel, fullLabel], {
+        title: getLocale() === 'zh-CN' ? '选择 HAR 导出方式' : 'Choose HAR export mode'
+      });
+      if (!mode) return;
+      const target = await vscode.window.showSaveDialog({
+        defaultUri: vscode.Uri.file(path.join(os.homedir(), 'Downloads', `jproxy-${Date.now()}.har`)),
+        filters: { HAR: ['har'] }
+      });
+      if (!target) return;
+      try {
+        const client = new JProxyApiClient({ port: sharedInfo?.port, token: sharedInfo?.manageToken });
+        const har = await client.exportHar({ redact: mode === redactLabel });
+        await fsp.writeFile(target.fsPath, har, 'utf8');
+        void vscode.window.showInformationMessage(
+          getLocale() === 'zh-CN' ? `HAR 已导出：${target.fsPath}` : `HAR exported: ${target.fsPath}`
+        );
+      } catch (err) {
+        void vscode.window.showErrorMessage(`jProxy: ${(err as Error).message}`);
+      }
+    }],
+    ['jproxy.copyMcpConfig', async () => {
+      const config = JSON.stringify({
+        mcpServers: {
+          jproxy: {
+            command: 'npx',
+            args: ['-y', '@fefeding/jproxy', 'mcp']
+          }
+        }
+      }, null, 2);
+      await vscode.env.clipboard.writeText(config);
+      void vscode.window.showInformationMessage(
+        getLocale() === 'zh-CN'
+          ? 'MCP 配置已复制，粘贴到 .vscode/mcp.json 或 AI 工具的 mcp.json 即可'
+          : 'MCP config copied. Paste into .vscode/mcp.json or your AI tool mcp.json.'
+      );
     }]
   ];
   for (const [id, handler] of commands) {

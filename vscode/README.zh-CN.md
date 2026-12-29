@@ -48,6 +48,9 @@ code --install-extension vscode-jproxy-<version>.vsix
 | `jProxy: 打开控制台` | 打开规则编辑器与抓包表格 |
 | `jProxy: 打开规则文件` | 编辑工作区中的 `.jproxy/rules.txt` |
 | `jProxy: 查看 CA 安装说明` | 生成本地根证书并显示信任方法 |
+| `jProxy: 发送抓包分析到 AI 对话` | 生成脱敏的抓包分析摘要并注入当前编辑器的 AI 对话框 |
+| `jProxy: 导出抓包为 HAR` | 选择脱敏或完整导出 HAR 并保存到本地 |
+| `jProxy: 复制 MCP 配置` | 复制 `mcp.json` 配置，供 AI 助手直接调用 jProxy 工具 |
 
 ## 设置
 
@@ -57,7 +60,7 @@ code --install-extension vscode-jproxy-<version>.vsix
 | `jproxy.mitm` | `true` | 使用 jProxy 根证书解密 HTTPS 流量 |
 | `jproxy.rulesFile` | 空 | 自定义规则文件路径；为空时使用工作区 `.jproxy/rules.txt`，未打开文件夹时使用 `~/.jproxy/rules.txt` |
 
-如果 `9981` 端口已被占用，请修改 `jproxy.proxyPort`，并把系统代理也改成同一端口。
+如果 `9981` 端口已被其他进程占用，插件会按与 CLI 相同的确定性序列自动向后寻找空闲端口（默认 `9981~10080`），多个编码工具窗口与 CLI 会收敛到同一个端口；此时状态栏会显示实际端口，请将系统/浏览器代理指向该端口。也可直接修改 `jproxy.proxyPort` 指定固定端口。
 
 ## 规则
 
@@ -93,9 +96,14 @@ api.example.com/api/*  resBody://{"ok":true}
 
 - **没有抓到请求：** 确认代理已启动，且系统/浏览器代理指向 `127.0.0.1:9981`。
 - **HTTPS 提示证书错误：** 信任 jProxy 根证书后重启浏览器。
-- **端口被占用：** 修改 `jproxy.proxyPort`，并将系统代理改为新端口。
+- **端口被占用：** 默认会自动改用后续空闲端口（状态栏可见），把系统代理改为该端口即可；需要固定端口时修改 `jproxy.proxyPort`。
 - **规则没有生效：** 保存规则文件；控制台会在保存前显示校验问题。
+
+## AI 助手接入
+
+- 运行 **jProxy: 发送抓包分析到 AI 对话**，即可把脱敏后的域名分布、重复请求、慢请求、规则命中与安全提示直接送入 CodeBuddy / Cursor / VS Code 等 AI 对话框。
+- 运行 **jProxy: 复制 MCP 配置**，把配置粘贴到 AI 工具的 `mcp.json`；随后 AI 可直接调用 `jproxy_status`、`jproxy_analyze`、`jproxy_capture_detail`、`jproxy_export_har`、`jproxy_rules_*` 等工具，无需访问插件源码。详见仓库根目录 `API.md`。
 
 ## 隐私
 
-流量由扩展在本地处理。抓包记录只保留在当前编辑器会话中，根证书文件也只保存在本机。
+流量由扩展在本地处理。抓包记录只保留在当前编辑器会话中，根证书文件也只保存在本机。面向 AI 的分析与导出默认脱敏 Cookie、Token、newticket 等敏感字段。
