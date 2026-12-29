@@ -1073,7 +1073,7 @@ Usage:
   jproxy rule edit                  使用 $EDITOR / $VISUAL 编辑规则并校验
   jproxy captures [--q ...] [--rule ...] [--limit 50] [--json]
                                     查看运行中实例的抓包摘要
-  jproxy analyze [--format markdown|json] [--q ...] [--redact|--no-redact]
+  jproxy analyze [--format markdown|json] [--q ...] [--no-redact]
                                     聚合分析抓包（默认脱敏，适合交给 AI）
   jproxy export [--out file.har] [--q ...] [--ids id1,id2] [--redact]
                                     导出 HAR（--redact 脱敏 Cookie/Token 等）

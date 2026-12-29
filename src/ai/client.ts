@@ -47,6 +47,12 @@ interface RawResponse {
   text: string;
 }
 
+function isConnectionError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'ENOTFOUND'
+    || (err instanceof Error && err.message.includes('timed out'));
+}
+
 export class JProxyApiClient {
   private readonly options: JProxyClientOptions;
   private resolved?: { port: number; token?: string };
@@ -68,8 +74,13 @@ export class JProxyApiClient {
     return this.resolved;
   }
 
-  private async request(method: string, route: string, body?: unknown): Promise<RawResponse> {
-    const { port, token } = await this.resolve();
+  private requestOnce(
+    port: number,
+    token: string | undefined,
+    method: string,
+    route: string,
+    body?: unknown
+  ): Promise<RawResponse> {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     return new Promise<RawResponse>((resolve, reject) => {
       const req = http.request(
@@ -95,6 +106,21 @@ export class JProxyApiClient {
       if (payload) req.write(payload);
       req.end();
     });
+  }
+
+  private async request(method: string, route: string, body?: unknown): Promise<RawResponse> {
+    const { port, token } = await this.resolve();
+    try {
+      return await this.requestOnce(port, token, method, route, body);
+    } catch (err) {
+      if (this.options.port || !isConnectionError(err)) throw err;
+      // 实例重启（尤其端口回退换端口）后失效缓存并重新发现一次；
+      // 只有端口或令牌变化才重试，避免对同一实例重复执行写操作。
+      this.resolved = undefined;
+      const refreshed = await this.resolve();
+      if (refreshed.port === port && refreshed.token === token) throw err;
+      return this.requestOnce(refreshed.port, refreshed.token, method, route, body);
+    }
   }
 
   private async call<T>(method: string, route: string, body?: unknown): Promise<T> {

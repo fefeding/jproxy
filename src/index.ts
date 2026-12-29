@@ -99,6 +99,7 @@ export {
   redactJsonValue,
   redactInlineSecrets,
   redactBodyText,
+  redactCaptureSummary,
   redactCaptureDetail,
   redactHar
 } from './ai/redact';

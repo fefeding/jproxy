@@ -603,13 +603,20 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
         created?.close().catch(() => undefined)
       ]);
       if (port > 0 && isPortInUseError(err)) {
-        const next = await resolveStartPort(port);
-        if (next.existing) {
-          attachShared(next.existing);
-          break;
+        let next: Awaited<ReturnType<typeof resolveStartPort>> | undefined;
+        try {
+          next = await resolveStartPort(port);
+        } catch {
+          // 回退区间已无可用端口时落到下方失败处理，避免抛出未捕获异常
         }
-        scanPort = next.port > port ? next.port : port + 1;
-        continue;
+        if (next) {
+          if (next.existing) {
+            attachShared(next.existing);
+            break;
+          }
+          scanPort = next.port > port ? next.port : port + 1;
+          continue;
+        }
       }
       proxy = undefined;
       manageServer = undefined;
@@ -758,9 +765,13 @@ async function detectExistingInstance(): Promise<void> {
       if (await tryAttach(port, status)) return;
     }
     // 9981 被其他进程占用时，实例会按与启动相同的确定性序列后移；遇到第一个空闲端口即停。
-    const fallback = await resolveStartPort(configured);
-    if (!fresh()) return;
-    if (fallback.existing) attachShared(fallback.existing);
+    try {
+      const fallback = await resolveStartPort(configured);
+      if (!fresh()) return;
+      if (fallback.existing) attachShared(fallback.existing);
+    } catch {
+      // 回退区间全部被占用或探测失败时保持未连接状态；该函数常被 void 调用，不能产生未处理 rejection。
+    }
   })().finally(() => {
     detectInFlight = undefined;
   });

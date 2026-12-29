@@ -117,35 +117,61 @@ export function redactHeaders<T extends Record<string, unknown>>(headers: T): T 
   return result as T;
 }
 
-/** 递归脱敏 JSON 值 */
-export function redactJsonValue(value: unknown, key?: string): unknown {
-  if (key && typeof value === 'string' && isSensitiveKey(key, SENSITIVE_BODY_KEYS)) return REDACTED;
-  if (Array.isArray(value)) return value.map((item) => redactJsonValue(item));
+/** 递归脱敏 JSON 值（含嵌套的 JSON 字符串），depth 限制嵌套解析层数 */
+export function redactJsonValue(value: unknown, key?: string, depth = 0): unknown {
+  if (key && value !== null && value !== undefined && isSensitiveKey(key, SENSITIVE_BODY_KEYS)) return REDACTED;
+  if (Array.isArray(value)) return value.map((item) => redactJsonValue(item, undefined, depth));
   if (value && typeof value === 'object') {
     const result: Record<string, unknown> = {};
     for (const [childKey, childValue] of Object.entries(value as Record<string, unknown>)) {
-      result[childKey] = redactJsonValue(childValue, childKey);
+      result[childKey] = redactJsonValue(childValue, childKey, depth);
     }
     return result;
+  }
+  if (typeof value === 'string' && depth < 3) {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const nested: unknown = JSON.parse(value);
+        if (nested && typeof nested === 'object') {
+          return JSON.stringify(redactJsonValue(nested, undefined, depth + 1));
+        }
+      } catch {
+        /* 普通字符串 */
+      }
+    }
   }
   return value;
 }
 
 /** 对非 JSON 文本中的 `key=value` / `key: value` 敏感片段做行内替换 */
 export function redactInlineSecrets(text: string): string {
-  const keys = Array.from(SENSITIVE_BODY_KEYS).join('|');
-  const pattern = new RegExp(`([?&;\\s"']?(?:${keys})[\\s"']*[:=][\\s"']*)([^&;\\s"',}\\r\\n]+)`, 'gi');
+  // 长键优先，且在键前禁止紧邻字母/数字/下划线，避免 status_code 被 code 误伤。
+  const keys = Array.from(SENSITIVE_BODY_KEYS).sort((a, b) => b.length - a.length).join('|');
+  const pattern = new RegExp(
+    `((?<![A-Za-z0-9_])(?:${keys})[\\s"']*[:=][\\s"']*)` +
+    `(?:(?:bearer|basic|digest|token|api[-_]?key)\\s+)?([^&;\\s"',}\\r\\n]+)`,
+    'gi'
+  );
   return text.replace(pattern, `$1${REDACTED}`);
 }
 
-/** 对请求/响应正文脱敏：JSON 结构化递归，其余文本行内替换 */
+/** 对请求/响应正文脱敏：JSON 结构化递归（含双重编码字符串），其余文本行内替换 */
 export function redactBodyText(text: unknown, contentType = ''): unknown {
   if (typeof text !== 'string' || !text) return text;
   const trimmed = text.trim();
-  const looksJson = /json/i.test(contentType) || trimmed.startsWith('{') || trimmed.startsWith('[');
+  const looksJson = /json/i.test(contentType)
+    || trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"');
   if (looksJson) {
     try {
-      const parsed: unknown = JSON.parse(text);
+      let parsed: unknown = JSON.parse(text);
+      for (let depth = 0; depth < 3 && typeof parsed === 'string'; depth++) {
+        try {
+          parsed = JSON.parse(parsed);
+        } catch {
+          break;
+        }
+      }
       return JSON.stringify(redactJsonValue(parsed));
     } catch {
       /* 非合法 JSON，退回行内替换 */
@@ -154,10 +180,18 @@ export function redactBodyText(text: unknown, contentType = ''): unknown {
   return redactInlineSecrets(text);
 }
 
-/** 对单条抓包详情脱敏 */
-export function redactCaptureDetail<T extends Record<string, unknown>>(detail: T): T {
-  const output: Record<string, unknown> = { ...detail };
+/** 对抓包摘要脱敏（url、upstreamUrl 与 path） */
+export function redactCaptureSummary<T extends object>(summary: T): T {
+  const output: Record<string, unknown> = { ...(summary as Record<string, unknown>) };
   if (typeof output.url === 'string') output.url = redactUrl(output.url);
+  if (typeof output.upstreamUrl === 'string') output.upstreamUrl = redactUrl(output.upstreamUrl);
+  if (typeof output.path === 'string') output.path = redactInlineSecrets(output.path);
+  return output as T;
+}
+
+/** 对单条抓包详情脱敏 */
+export function redactCaptureDetail<T extends object>(detail: T): T {
+  const output: Record<string, unknown> = redactCaptureSummary(detail) as Record<string, unknown>;
   if (output.reqHeaders && typeof output.reqHeaders === 'object') {
     output.reqHeaders = redactHeaders(output.reqHeaders as Record<string, unknown>);
   }
@@ -169,6 +203,9 @@ export function redactCaptureDetail<T extends Record<string, unknown>>(detail: T
     output.reqBody = redactBodyText(output.reqBody, String((output.reqHeaders as Record<string, unknown> | undefined)?.['content-type'] || ''));
   }
   if (typeof output.resBody === 'string') output.resBody = redactBodyText(output.resBody, contentType);
+  // 二进制正文是 base64 不透明数据，无法结构化脱敏，直接整体替换。
+  if (typeof output.reqBase64 === 'string') output.reqBase64 = REDACTED;
+  if (typeof output.resBase64 === 'string') output.resBase64 = REDACTED;
   return output as T;
 }
 
@@ -205,8 +242,9 @@ export function redactHar(har: unknown): unknown {
         const name = String(item.name || '');
         const set = list === req?.queryString ? SENSITIVE_QUERY_KEYS
           : list === req?.headers || list === res?.headers ? SENSITIVE_HEADERS
-          : SENSITIVE_BODY_KEYS;
-        if (isSensitiveKey(name, set)) item.value = REDACTED;
+          : undefined;
+        // Cookie 值本质都是凭据，不依赖名称白名单，无条件脱敏。
+        if (!set || isSensitiveKey(name, set)) item.value = REDACTED;
       }
     }
     if (req?.postData && typeof req.postData.text === 'string') {

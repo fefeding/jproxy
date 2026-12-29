@@ -3,8 +3,10 @@ import {
   REDACTED,
   redactBodyText,
   redactCaptureDetail,
+  redactCaptureSummary,
   redactHar,
   redactHeaders,
+  redactInlineSecrets,
   redactJsonValue,
   redactUrl
 } from '../src/ai/redact';
@@ -85,5 +87,63 @@ describe('capture redaction', () => {
     expect(entry.response.headers[0].value).toBe(REDACTED);
     expect(entry.response.content.text).not.toContain('xyz');
     expect(har.log.entries[0].request.headers[0].value).toBe('Hm=1');
+  });
+});
+
+describe('redaction hardening regressions', () => {
+  it('redacts numeric and non-string sensitive JSON values', () => {
+    expect(redactJsonValue({ uid: 12345, account_id: 987654321, token: 'abc', ok: true })).toEqual({
+      uid: REDACTED, account_id: REDACTED, token: REDACTED, ok: true
+    });
+  });
+
+  it('redacts full Authorization credentials including auth schemes in plain text', () => {
+    expect(redactInlineSecrets('Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret'))
+      .toBe(`Authorization: ${REDACTED}`);
+    expect(redactInlineSecrets('"authorization": "Basic dXNlcjpwYXNz"'))
+      .toBe(`"authorization": "${REDACTED}"`);
+  });
+
+  it('redacts every HAR cookie value regardless of cookie name', () => {
+    const out = redactHar({
+      log: { entries: [{ request: { url: 'https://a.com', cookies: [
+        { name: 'JSESSIONID', value: 's3cr3t' },
+        { name: 'PHPSESSID', value: 'p1' },
+        { name: 'sid', value: 's2' }
+      ] } }] }
+    }) as { log: { entries: Array<{ request: { cookies: Array<{ value: string }> } }> } };
+    expect(out.log.entries[0].request.cookies.map((cookie) => cookie.value)).toEqual([REDACTED, REDACTED, REDACTED]);
+  });
+
+  it('redacts double-encoded JSON string bodies', () => {
+    const body = JSON.stringify({ ext: '{"nickName":"bob","token":"abc"}' });
+    const out = String(redactBodyText(body, 'application/json'));
+    expect(out).not.toContain('bob');
+    expect(out).not.toContain('abc');
+    expect(JSON.parse(out).ext).toContain(REDACTED);
+  });
+
+  it('does not over-redact unrelated keys ending with a sensitive word', () => {
+    expect(redactInlineSecrets('status_code=200; error_code:500')).toBe('status_code=200; error_code:500');
+  });
+
+  it('redacts upstreamUrl and binary bodies in summaries and details', () => {
+    const summary = redactCaptureSummary({
+      url: 'https://a.com/?token=abc',
+      upstreamUrl: 'https://b.com/?skey=xyz',
+      path: '/p?ticket=t1'
+    });
+    expect(summary.url).not.toContain('abc');
+    expect(summary.upstreamUrl).not.toContain('xyz');
+    expect(summary.path).not.toContain('t1');
+    const detail = redactCaptureDetail({
+      url: 'https://a.com/',
+      upstreamUrl: 'https://b.com/?token=xyz',
+      reqBase64: 'AAAA',
+      resBase64: 'BBBB'
+    });
+    expect(detail.upstreamUrl).not.toContain('xyz');
+    expect(detail.reqBase64).toBe(REDACTED);
+    expect(detail.resBase64).toBe(REDACTED);
   });
 });

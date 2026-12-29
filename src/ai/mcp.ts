@@ -10,8 +10,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { getVersion } from '../core/har';
 import { JProxyApiClient } from './client';
-import { formatAnalysisMarkdown } from './analyze';
-import { redactInlineSecrets, redactUrl } from './redact';
+import { escapeMarkdownCell, formatAnalysisMarkdown } from './analyze';
+import { redactCaptureSummary } from './redact';
 
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 
@@ -266,15 +266,11 @@ export function createMcpHandler(options: McpServerOptions = {}): {
           const limit = Math.min(500, Math.max(1, num(args.limit) || 50));
           const { total, items } = await client.getCaptures({ q: str(args.q), rule: str(args.rule), limit });
           const redact = args.redact !== false;
-          const safeItems = redact ? items.map((item) => ({
-            ...item,
-            url: item.url ? redactUrl(item.url) : item.url,
-            path: item.path ? redactInlineSecrets(item.path) : item.path
-          })) : items;
+          const safeItems = redact ? items.map((item) => redactCaptureSummary(item)) : items;
           if (args.format === 'markdown') {
             const lines = [`# 抓包列表（共 ${total} 条，显示 ${safeItems.length} 条）`, '', '| 方法 | 状态 | 域名 | 路径 | 耗时(ms) | 命中规则 |', '| --- | ---: | --- | --- | ---: | --- |'];
             for (const item of safeItems) {
-              lines.push(`| ${item.method || ''} | ${item.statusCode || ''} | ${item.host || ''} | \`${(item.path || '').replace(/\|/g, '\\|')}\` | ${item.timing?.duration || 0} | ${(item.matchedRules || []).join('; ')} |`);
+              lines.push(`| ${escapeMarkdownCell(item.method)} | ${escapeMarkdownCell(item.statusCode)} | ${escapeMarkdownCell(item.host)} | \`${escapeMarkdownCell(item.path)}\` | ${escapeMarkdownCell(item.timing?.duration || 0)} | ${escapeMarkdownCell((item.matchedRules || []).join('; '))} |`);
             }
             return toolText(lines.join('\n'));
           }
@@ -314,8 +310,16 @@ export function createMcpHandler(options: McpServerOptions = {}): {
             ids: Array.isArray(args.ids) ? args.ids.filter((x): x is string => typeof x === 'string') : undefined,
             redact
           });
-          const target = str(args.outputPath)
-            || path.join(os.tmpdir(), `jproxy-export-${Date.now()}.har`);
+          const tmpRoot = path.resolve(os.tmpdir());
+          const requested = str(args.outputPath);
+          let target = path.join(tmpRoot, `jproxy-export-${Date.now()}.har`);
+          if (requested) {
+            const resolved = path.resolve(requested);
+            if (resolved !== tmpRoot && !resolved.startsWith(tmpRoot + path.sep)) {
+              throw new Error('outputPath 必须位于系统临时目录内');
+            }
+            target = resolved;
+          }
           await fs.writeFile(target, har, 'utf8');
           const entries = (JSON.parse(har) as { log?: { entries?: unknown[] } }).log?.entries?.length || 0;
           return toolText({ path: target, bytes: Buffer.byteLength(har), entries, redacted: redact });
@@ -389,7 +393,7 @@ export function createMcpHandler(options: McpServerOptions = {}): {
     switch (method) {
       case 'initialize':
         result = {
-          protocolVersion: str(params.protocolVersion) || MCP_PROTOCOL_VERSION,
+          protocolVersion: MCP_PROTOCOL_VERSION,
           capabilities: { tools: {}, resources: {}, prompts: {} },
           serverInfo: { name: 'jproxy', version: getVersion() }
         };
@@ -427,7 +431,9 @@ export function createMcpHandler(options: McpServerOptions = {}): {
             case 'jproxy://captures': {
               const { items } = await client.getCaptures({ limit: 200 });
               const lines = ['| 方法 | 状态 | 域名 | 路径 | 耗时(ms) |', '| --- | ---: | --- | --- | ---: |'];
-              for (const item of items) lines.push(`| ${item.method || ''} | ${item.statusCode || ''} | ${item.host || ''} | \`${redactInlineSecrets(item.path || '').replace(/\|/g, '\\|')}\` | ${item.timing?.duration || 0} |`);
+              for (const item of items.map((entry) => redactCaptureSummary(entry))) {
+                lines.push(`| ${escapeMarkdownCell(item.method)} | ${escapeMarkdownCell(item.statusCode)} | ${escapeMarkdownCell(item.host)} | \`${escapeMarkdownCell(item.path)}\` | ${escapeMarkdownCell(item.timing?.duration || 0)} |`);
+              }
               text = lines.join('\n');
               mimeType = 'text/markdown';
               break;

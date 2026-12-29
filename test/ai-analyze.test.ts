@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeCaptures, formatAnalysisMarkdown, type CaptureLike } from '../src/ai/analyze';
+import { analyzeCaptures, escapeMarkdownCell, formatAnalysisMarkdown, type CaptureLike } from '../src/ai/analyze';
 
 const items: CaptureLike[] = [
   {
@@ -57,5 +57,39 @@ describe('capture analysis', () => {
     expect(md).toContain('## 最慢请求');
     expect(md).toContain('## 错误请求');
     expect(md).not.toContain('secret');
+  });
+});
+
+describe('analysis regression fixes', () => {
+  it('does not claim redaction when redact is disabled', () => {
+    const result = analyzeCaptures(items, { redact: false });
+    expect(result.insights.join('\n')).toContain('当前未脱敏');
+    expect(result.insights.join('\n')).not.toContain('报告中已脱敏');
+  });
+
+  it('reports network errors that have no 4xx/5xx status code', () => {
+    const result = analyzeCaptures([{
+      id: 'net', method: 'GET', url: 'https://a.com/', host: 'a.com', statusCode: 0, error: 'ECONNREFUSED'
+    }]);
+    const insights = result.insights.join('\n');
+    expect(insights).toContain('网络错误×1');
+    expect(insights).not.toContain('无 HTTP 错误');
+    expect(result.security.failedCount).toBe(1);
+  });
+
+  it('caps error rows with topN', () => {
+    const many = Array.from({ length: 8 }, (_, i) => ({
+      id: String(i), method: 'GET', url: `https://a.com/${i}`, host: 'a.com', statusCode: 500
+    }));
+    expect(analyzeCaptures(many, { topN: 3 }).errors).toHaveLength(3);
+  });
+
+  it('escapes Markdown table cells', () => {
+    expect(escapeMarkdownCell('a|b')).toBe('a\\|b');
+    const md = formatAnalysisMarkdown(analyzeCaptures([{
+      id: '1', method: 'GET|POST', url: 'https://a.com/', host: 'a|b.com', statusCode: 200
+    }]));
+    expect(md).toContain('a\\|b.com');
+    expect(md).toContain('GET\\|POST');
   });
 });

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { JProxyApiClient, JProxyApiError } from '../src/ai/client';
-import { API_DOCS_MARKDOWN, createMcpHandler } from '../src/ai/mcp';
+import { API_DOCS_MARKDOWN, MCP_PROTOCOL_VERSION, createMcpHandler } from '../src/ai/mcp';
 
 const TOKEN = 'test-manage-token';
 const items = [
@@ -111,6 +111,22 @@ describe('JProxyApiClient', () => {
     await expect(client.resolve()).rejects.toThrow(JProxyApiError);
   });
 
+  it('rediscovers the instance after a restart on a different port', async () => {
+    const dead = http.createServer();
+    await new Promise<void>((resolve) => dead.listen(0, '127.0.0.1', resolve));
+    const deadPort = (dead.address() as { port: number }).port;
+    await new Promise<void>((resolve) => dead.close(() => resolve()));
+    let discoverCount = 0;
+    const client = new JProxyApiClient({
+      discover: async () => {
+        discoverCount += 1;
+        return { pid: 1, port: discoverCount === 1 ? deadPort : port, owner: 'cli', startedAt: 1, manageToken: TOKEN };
+      }
+    });
+    expect(await client.getStatus()).toMatchObject({ product: 'jproxy' });
+    expect(discoverCount).toBe(2);
+  });
+
   it('redacts HAR export on demand', async () => {
     const client = new JProxyApiClient({ port, token: TOKEN });
     const raw = await client.exportHar();
@@ -187,5 +203,49 @@ describe('MCP handler', () => {
       result: { contents: Array<{ text: string }> }
     };
     expect(docs.result.contents[0].text).toContain('/api/captures');
+  });
+});
+
+describe('MCP hardening regressions', () => {
+  it('returns the supported protocol version regardless of client request', async () => {
+    const res = await mcp.handle({ jsonrpc: '2.0', id: 20, method: 'initialize', params: { protocolVersion: '2099-01-01' } });
+    expect(res).toMatchObject({ result: { protocolVersion: MCP_PROTOCOL_VERSION } });
+  });
+
+  it('rejects HAR export paths outside the temp directory', async () => {
+    const outside = path.resolve(os.tmpdir(), '..', 'escaped.har');
+    const res = await mcp.handle({
+      jsonrpc: '2.0', id: 21, method: 'tools/call',
+      params: { name: 'jproxy_export_har', arguments: { outputPath: outside } }
+    });
+    expect(res).toMatchObject({ result: { isError: true } });
+    expect(JSON.stringify(res)).toContain('outputPath 必须位于系统临时目录内');
+  });
+
+  it('redacts upstreamUrl and escapes Markdown cells in capture listings', async () => {
+    const stubHandler = createMcpHandler({
+      client: {
+        getCaptures: async () => ({ total: 1, items: [{
+          id: 'x', method: 'GET|POST', url: 'https://a.com/?token=abc',
+          upstreamUrl: 'https://b.com/?skey=xyz', host: 'a|b.com', path: '/p?ticket=t1',
+          timing: { duration: 10 }, matchedRules: ['a|b']
+        }] })
+      } as unknown as JProxyApiClient
+    });
+    const json = await stubHandler.handle({
+      jsonrpc: '2.0', id: 22, method: 'tools/call', params: { name: 'jproxy_captures' }
+    }) as { result: { content: Array<{ text: string }> } };
+    expect(json.result.content[0].text).not.toContain('abc');
+    expect(json.result.content[0].text).not.toContain('xyz');
+    expect(json.result.content[0].text).not.toContain('t1');
+    const md = await stubHandler.handle({
+      jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'jproxy_captures', arguments: { format: 'markdown' } }
+    }) as { result: { content: Array<{ text: string }> } };
+    expect(md.result.content[0].text).toContain('a\\|b.com');
+    const resource = await stubHandler.handle({
+      jsonrpc: '2.0', id: 24, method: 'resources/read', params: { uri: 'jproxy://captures' }
+    }) as { result: { contents: Array<{ text: string }> } };
+    expect(resource.result.contents[0].text).not.toContain('abc');
+    expect(resource.result.contents[0].text).not.toContain('xyz');
   });
 });

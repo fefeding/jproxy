@@ -75,7 +75,7 @@ jproxy mcp                                        # 以 stdio 启动 MCP server
 - **资源**：`jproxy://status`、`jproxy://captures`、`jproxy://analysis`、`jproxy://rules`、`jproxy://api-docs`（内嵌本页速查，AI 无需读源码）。
 - **Prompts**：`analyze-traffic`、`debug-rule`。
 
-写操作保护：`jproxy_rules_update`（写入前先校验）与 `jproxy_clear_captures` 必须显式传入 `confirm: true`；`jproxy_export_har` 默认写临时目录并返回路径，避免大 HAR 塞满对话上下文。
+写操作保护：`jproxy_rules_update`（写入前先校验）与 `jproxy_clear_captures` 必须显式传入 `confirm: true`；`jproxy_export_har` 只写系统临时目录（自定义 `outputPath` 亦限定在该目录内）并返回路径，避免大 HAR 塞满对话上下文或覆盖任意文件。
 
 ## 脱敏策略
 
@@ -83,6 +83,7 @@ jproxy mcp                                        # 以 stdio 启动 MCP server
 
 - 敏感头：`authorization`、`cookie`、`set-cookie`、`x-jproxy-token`、`x-api-key` 等 → `[REDACTED]`
 - 敏感查询参数：`token`、`login_id`、`biz_token`、`account_id`、`password`、`newticket`、`ticket`、`a8key`、`skey`、`signature` 等
-- 敏感正文字段：上述字段及 `uid`、`nickname`、`idcard`、`mobile`、`phone`、`email`、`address`、`openid` 等（支持 JSON 递归与非 JSON 行内片段）
+- 敏感正文字段：上述字段及 `uid`、`nickname`、`idcard`、`mobile`、`phone`、`email`、`address`、`openid` 等；数字等非字符串值同样脱敏（支持 JSON 递归、双重编码 JSON 与非 JSON 行内片段，含 `Bearer`/`Basic` 凭据）
+- HAR Cookie、详情的 `reqBase64`/`resBase64` 以及摘要的 `url`/`upstreamUrl`/`path` 在脱敏模式下统一处理；Cookie 与二进制正文无条件替换
 
 脱敏保留请求结构，只替换值，便于 AI 分析链路而不接触凭据。
