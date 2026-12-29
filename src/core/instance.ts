@@ -238,6 +238,79 @@ export async function resolveInstance(port: number): Promise<InstanceResolution>
   return { kind: 'foreign', port, status };
 }
 
+/** 默认端口被占用时向后探测的候选端口个数（9981 起默认覆盖 9981~10080） */
+export const PORT_FALLBACK_ATTEMPTS = 100;
+
+/** 从 basePort 起生成连续的候选端口；0 表示交给操作系统分配，不做探测。 */
+export function candidatePorts(basePort: number, attempts = PORT_FALLBACK_ATTEMPTS): number[] {
+  if (!Number.isInteger(basePort) || basePort < 0 || basePort > 65535) return [];
+  if (basePort === 0) return [0];
+  const end = Math.min(65535, basePort + Math.max(1, attempts) - 1);
+  const ports: number[] = [];
+  for (let port = basePort; port <= end; port++) ports.push(port);
+  return ports;
+}
+
+/**
+ * 为启动挑选端口：CLI 与多个编辑器窗口共用这条确定性序列。
+ * 命中已有 jProxy 实例时返回 existing 以便直接复用；被其他进程占用则跳过；空闲则返回 port。
+ */
+export interface InstancePortResolution {
+  port: number;
+  /** 已存在的 jProxy 实例，命中时直接复用，不再启动新监听 */
+  existing?: InstanceInfo;
+}
+
+export async function resolveStartPort(
+  basePort: number,
+  attempts = PORT_FALLBACK_ATTEMPTS
+): Promise<InstancePortResolution> {
+  const ports = candidatePorts(basePort, attempts);
+  if (!ports.length) throw new Error(`invalid starting port: ${basePort}`);
+  if (ports[0] === 0) return { port: 0 };
+  for (const port of ports) {
+    const resolution = await resolveInstance(port);
+    if (resolution.kind === 'self') return { port: resolution.info.port, existing: resolution.info };
+    if (resolution.kind === 'free') return { port };
+  }
+  throw new Error(`no available port in ${ports[0]}-${ports[ports.length - 1]}`);
+}
+
+/** 监听阶段遇到端口已被占用（或无权绑定）时，由调用方切换到下一个候选端口。 */
+export function isPortInUseError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EADDRINUSE' || code === 'EACCES';
+}
+
+/** 由 /api/status 自报身份与磁盘实例锁合并出共享连接信息；仅匹配的锁才提供管理令牌。 */
+export function instanceInfoFromStatus(
+  port: number,
+  status: PortStatus,
+  lock?: InstanceInfo
+): InstanceInfo | undefined {
+  const pid = status.info?.pid || status.pid || lock?.pid || 0;
+  if (!pid) return undefined;
+  const matchesLock = !!lock && lock.pid === pid && lock.port === port;
+  if (status.info) {
+    return {
+      ...status.info,
+      startedAt: matchesLock ? lock!.startedAt : 0,
+      ...(matchesLock && lock!.manageToken ? { manageToken: lock!.manageToken } : {})
+    };
+  }
+  if (matchesLock) return { ...lock! };
+  return {
+    pid,
+    port,
+    owner: lock?.owner === 'vscode' ? 'vscode' : 'cli',
+    startedAt: lock?.startedAt || 0,
+    app: lock?.app,
+    host: lock?.host,
+    workspace: lock?.workspace,
+    rulesFile: lock?.rulesFile
+  };
+}
+
 function describeOwner(info: InstanceInfo): string {
   const parts = [info.owner === 'cli' ? 'CLI' : '编辑器扩展'];
   if (info.app) parts.push(info.app);

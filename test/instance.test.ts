@@ -21,12 +21,17 @@ import { PRODUCT_NAME } from '../src/core/constants';
 import { defaultRulesComment } from '../src/rules/reference';
 import {
   acquireInstance,
+  candidatePorts,
   describeInstanceResolution,
+  instanceInfoFromStatus,
+  isPortInUseError,
   localInstanceIdentity,
+  PORT_FALLBACK_ATTEMPTS,
   probePort,
   readInstance,
   releaseInstance,
   resolveInstance,
+  resolveStartPort,
   writeInstance
 } from '../src/core/instance';
 
@@ -335,6 +340,64 @@ describe('端口占用探测与归属识别', () => {
     const text = describeInstanceResolution(result);
     expect(text).toContain('2147483640');
     expect(text).not.toContain('与请求端口');
+  });
+
+  it('候选端口序列确定且覆盖默认回退区间', () => {
+    expect(candidatePorts(9981)).toEqual(Array.from({ length: PORT_FALLBACK_ATTEMPTS }, (_, i) => 9981 + i));
+    expect(candidatePorts(65530)).toEqual([65530, 65531, 65532, 65533, 65534, 65535]);
+    expect(candidatePorts(0)).toEqual([0]);
+    expect(candidatePorts(-1)).toEqual([]);
+  });
+
+  it('配置端口被非 jProxy 进程占用时按确定性序列后移', async () => {
+    const occupied = await listen((_req, res) => { res.writeHead(200); res.end('other'); });
+    const [first, second] = await Promise.all([resolveStartPort(occupied), resolveStartPort(occupied)]);
+    expect(first.port).toBeGreaterThan(occupied);
+    expect(first.port).toBeLessThanOrEqual(occupied + PORT_FALLBACK_ATTEMPTS);
+    expect(second.port).toBe(first.port);
+    expect((await probePort(first.port)).open).toBe(false);
+    expect(isPortInUseError({ code: 'EADDRINUSE' })).toBe(true);
+    expect(isPortInUseError(new Error('other'))).toBe(false);
+  });
+
+  it('回退端口上已有 jProxy 实例时返回 existing 并带上管理令牌', async () => {
+    const occupied = await listen((_req, res) => { res.writeHead(200); res.end('other'); });
+    const instancePort = occupied + 1;
+    if ((await probePort(instancePort)).open) return; // 端口恰被系统占用时跳过
+    const jproxy = await listen((req, res) => {
+      if (req.url === '/api/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          product: PRODUCT_NAME,
+          captures: 0,
+          pid: process.pid,
+          owner: 'cli',
+          rulesFile: path.join(temp, 'rules.txt')
+        }));
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    expect(jproxy).toBe(instancePort);
+    await writeInstance({ pid: process.pid, port: instancePort, owner: 'cli', startedAt: 123, manageToken: 'secret-token' });
+    const result = await resolveStartPort(occupied);
+    expect(result.port).toBe(instancePort);
+    expect(result.existing).toMatchObject({ pid: process.pid, port: instancePort, manageToken: 'secret-token' });
+  });
+
+  it('instanceInfoFromStatus 仅在锁匹配时补回管理令牌', () => {
+    const status = {
+      open: true,
+      jproxy: true,
+      pid: process.pid,
+      info: { pid: process.pid, port: 9982, owner: 'cli' as const, startedAt: 0, app: 'jproxy CLI' }
+    };
+    expect(instanceInfoFromStatus(9982, status, { pid: process.pid, port: 9982, owner: 'cli', startedAt: 42, manageToken: 'tok' }))
+      .toMatchObject({ pid: process.pid, port: 9982, startedAt: 42, manageToken: 'tok' });
+    expect(instanceInfoFromStatus(9982, status, { pid: 999999, port: 9982, owner: 'cli', startedAt: 42, manageToken: 'tok' }))
+      .not.toHaveProperty('manageToken');
+    expect(instanceInfoFromStatus(9982, { open: true, jproxy: true })).toBeUndefined();
   });
 });
 
