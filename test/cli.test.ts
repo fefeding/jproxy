@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import vm from 'node:vm';
 import { build } from 'esbuild';
 import { describe, expect, it, vi } from 'vitest';
@@ -11,9 +12,11 @@ import {
   buildSystemProxyCommands,
   daemonArgs,
   deleteRules,
+  denyManagement,
   formatProxyEnvFallback,
   formatRuleList,
   getVersion,
+  isManageRequest,
   parseFlags,
   parseMacNetworkServices,
   parseProxyTarget,
@@ -313,5 +316,70 @@ describe('getVersion 在 CJS bundle 中可加载', () => {
       })
     ).not.toThrow();
     expect(module.exports.getVersion!()).toBe(getVersion());
+  });
+});
+
+describe('management guard and flags', () => {
+  it('denies non-loopback management requests with 403 and closes the connection', () => {
+    const resume = vi.fn();
+    const req = { resume } as unknown as IncomingMessage;
+    const writeHead = vi.fn();
+    const end = vi.fn();
+    const res = { writeHead, end } as unknown as ServerResponse;
+    denyManagement(req, res);
+    expect(resume).toHaveBeenCalledOnce();
+    expect(writeHead).toHaveBeenCalledWith(403, {
+      'content-type': 'text/plain; charset=utf-8',
+      'content-length': String(Buffer.from('jProxy management is loopback-only\n').length),
+      connection: 'close'
+    });
+    expect(end).toHaveBeenCalledWith(Buffer.from('jProxy management is loopback-only\n'));
+  });
+
+  it('parses all supported flags and forwards them to daemon args', () => {
+    const flags = parseFlags([
+      '--port', '9981', '--manage-port=9982', '--socks-port', '1080',
+      '--host=127.0.0.1', '--ca-dir', '/tmp/ca', '--no-mitm', '--daemon', '--open', '--unknown'
+    ]);
+    expect(flags).toEqual({
+      port: 9981, managePort: 9982, socksPort: 1080,
+      host: '127.0.0.1', caDir: '/tmp/ca', mitm: false, daemon: true, open: true
+    });
+    expect(daemonArgs(flags)).toEqual([
+      'start', '--port', '9981', '--manage-port', '9982', '--socks-port', '1080',
+      '--host', '127.0.0.1', '--no-mitm', '--ca-dir', '/tmp/ca'
+    ]);
+  });
+
+  it('builds off commands for every platform', () => {
+    expect(buildSystemProxyCommands('darwin', '127.0.0.1', 0)).toEqual([
+      ['networksetup', ['-setwebproxystate', 'Wi-Fi', 'off']],
+      ['networksetup', ['-setsecurewebproxystate', 'Wi-Fi', 'off']]
+    ]);
+    expect(buildSystemProxyCommands('win32', '127.0.0.1', 0)[0][1]).toContain('0');
+    expect(buildSystemProxyCommands('linux', '127.0.0.1', 0)).toEqual([
+      ['gsettings', ['set', 'org.gnome.system.proxy', 'mode', 'none']]
+    ]);
+  });
+
+  it('treats malformed request URLs as proxy requests', () => {
+    const reqWithUrl = (url: string) => ({ url }) as IncomingMessage;
+    expect(isManageRequest(reqWithUrl('http://['), 9981)).toBe(false);
+    expect(isManageRequest(reqWithUrl('//['), 9981)).toBe(false);
+  });
+
+  it('prints CA paths and install hints for --ca-dir without touching files', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await runCLI(['ca', 'status', '--ca-dir', '/tmp/jproxy-ca-test']);
+      const status = log.mock.calls.flat().join('\n');
+      expect(status).toContain('CA dir:      /tmp/jproxy-ca-test');
+      expect(status).toContain('/tmp/jproxy-ca-test/ca.cert.pem');
+      log.mockClear();
+      await runCLI(['ca', 'hint', '--ca-dir', '/tmp/jproxy-ca-test']);
+      expect(log.mock.calls.flat().join('\n')).toContain('/tmp/jproxy-ca-test/ca.cert.pem');
+    } finally {
+      log.mockRestore();
+    }
   });
 });
