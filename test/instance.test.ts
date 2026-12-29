@@ -251,11 +251,16 @@ describe('端口占用探测与归属识别', () => {
     await fsp.rm(temp, { recursive: true, force: true });
   });
 
-  const listen = (handler: http.RequestListener): Promise<number> =>
-    new Promise((resolve) => {
+  // 默认绑定随机临时端口；需要精确端口时显式传入（Linux 不会像 Windows 那样连号分配）。
+  const listen = (handler: http.RequestListener, port = 0): Promise<number> =>
+    new Promise((resolve, reject) => {
       const server = http.createServer(handler);
       servers.push(server);
-      server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port));
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve((server.address() as AddressInfo).port);
+      });
     });
 
   it('空闲端口被识别为 free', async () => {
@@ -364,21 +369,27 @@ describe('端口占用探测与归属识别', () => {
     const occupied = await listen((_req, res) => { res.writeHead(200); res.end('other'); });
     const instancePort = occupied + 1;
     if ((await probePort(instancePort)).open) return; // 端口恰被系统占用时跳过
-    const jproxy = await listen((req, res) => {
-      if (req.url === '/api/status') {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({
-          product: PRODUCT_NAME,
-          captures: 0,
-          pid: process.pid,
-          owner: 'cli',
-          rulesFile: path.join(temp, 'rules.txt')
-        }));
-      } else {
-        res.writeHead(404);
-        res.end();
-      }
-    });
+    let jproxy: number;
+    try {
+      jproxy = await listen((req, res) => {
+        if (req.url === '/api/status') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            product: PRODUCT_NAME,
+            captures: 0,
+            pid: process.pid,
+            owner: 'cli',
+            rulesFile: path.join(temp, 'rules.txt')
+          }));
+        } else {
+          res.writeHead(404);
+          res.end();
+        }
+      }, instancePort);
+    } catch (err) {
+      if (isPortInUseError(err)) return; // 探测与绑定之间被抢占时同样跳过
+      throw err;
+    }
     expect(jproxy).toBe(instancePort);
     await writeInstance({ pid: process.pid, port: instancePort, owner: 'cli', startedAt: 123, manageToken: 'secret-token' });
     const result = await resolveStartPort(occupied);
