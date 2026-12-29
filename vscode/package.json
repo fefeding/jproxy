@@ -2,7 +2,7 @@
   "name": "vscode-jproxy",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "publisher": "fefeding",
   "license": "MIT",
   "icon": "media/icon.png",
