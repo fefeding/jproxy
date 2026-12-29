@@ -2,7 +2,7 @@
   "name": "vscode-jproxy",
   "displayName": "%displayName%",
   "description": "%description%",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "publisher": "fefeding",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -143,7 +143,7 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "node esbuild.js --production",
+    "vscode:prepublish": "npm --prefix .. run build && node esbuild.js --production",
     "compile": "node esbuild.js",
     "watch": "node esbuild.js --watch",
     "dev": "node esbuild.js --watch",

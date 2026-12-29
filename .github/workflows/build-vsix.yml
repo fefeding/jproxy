@@ -128,6 +128,11 @@ jobs:
       - name: Install library dependencies for bundling and type-check
         run: npm ci --prefix .. --no-audit --no-fund
 
+      # The browser console page served on the proxy port needs the root dist/console.js
+      # inlined into extension.js. Never package the VSIX without building it first.
+      - name: Build root library and console bundle
+        run: npm run build --prefix ..
+
       - name: Type check extension
         run: npm run type-check
 
@@ -147,6 +152,24 @@ jobs:
       # *.vsix inside vscode/.
       - name: Package VSIX
         run: npm run package
+
+      # Regression guard: an empty __JPROXY_CONSOLE_BUNDLE__ still produces a valid VSIX,
+      # but the browser console falls back to "Console bundle missing" for every user.
+      - name: Verify console bundle is embedded in VSIX
+        run: |
+          python3 - <<'PY'
+          import glob, os, zipfile
+          vsix = glob.glob('*.vsix')[0]
+          console_size = os.path.getsize('../dist/console.js')
+          with zipfile.ZipFile(vsix) as z:
+              js = z.read('extension/dist/extension.js').decode('utf-8')
+          if len(js) < console_size + 250000 or 'mountConsole' not in js:
+              raise SystemExit(
+                  f'VSIX is missing the inlined console bundle: extension.js={len(js)}, '
+                  f'dist/console.js={console_size}'
+              )
+          print(f'OK: {vsix} ({len(js)} bytes) embeds console bundle ({console_size} bytes)')
+          PY
 
       - name: Upload VSIX artifact
         uses: actions/upload-artifact@v4

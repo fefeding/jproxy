@@ -1,4 +1,6 @@
 // 把扩展宿主与 Webview 两个产物都从仓库上层 ../src 直接编译进扩展包。
+// 浏览器控制台页面由根项目 npm run build 产出的 dist/console.js 注入到扩展宿主；
+// 生产打包前必须先构建根项目（见 package.json 的 vscode:prepublish），否则市场包打开浏览器控制台会提示缺少 bundle。
 // Webview 保持单文件 IIFE + 内联 <script>，避免 VSCode 派宿主对 type=module / 动态 import 的 CSP 兼容问题。
 const esbuild = require('esbuild');
 const path = require('path');
@@ -34,7 +36,9 @@ function readConsoleBundle() {
 async function main() {
   let consoleBundle = readConsoleBundle();
   if (!consoleBundle) {
-    console.warn('[esbuild] dist/console.js 缺失，浏览器控制台页面将不可用；请先运行 npm run build');
+    const message = '[esbuild] dist/console.js 缺失或为空，请先运行 npm run build（根项目）再打包扩展';
+    if (production) throw new Error(message);
+    console.warn(`${message}；浏览器控制台页面将不可用`);
   }
 
   const makeExtContext = () => esbuild.context({
