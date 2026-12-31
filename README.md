@@ -18,7 +18,7 @@ The core is TypeScript. Transport uses Node's built-in `http`/`https`/`tls`/`net
 | SOCKS5 | Implemented | CONNECT and UDP ASSOCIATE, optional username/password auth, rules and capture integration |
 | Reverse proxy | Implemented | Path routing, Host rewrite, TLS termination, validated WS/WSS pass-through and rule reuse |
 | Rewrite operators | Implemented | 22 built-ins; custom operators are pluggable |
-| Capture / management UI | Implemented | Web console: rule editor, filtered capture table with tabs by matched rule + imported tab, HAR / jProxy JSON import, multi-format export, pause, live SSE, system proxy and plugin panels |
+| Capture / management UI | Implemented | Web console: rule editor, filtered capture table with tabs by matched rule + per-package imported tabs, HAR / jProxy JSON import, multi-format export, pause, live SSE, system proxy and plugin panels |
 | npm module | Implemented | ESM/CJS with `.d.ts` entries |
 | VS Code extension | Implemented | Start/stop proxy, capture tree, rule editor, dashboard and configurable ports |
 | Reliability | Implemented | Connect/response timeouts, aborted-response handling, upstream-proxy Basic auth, IPv6 support |

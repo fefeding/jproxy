@@ -16,12 +16,12 @@ export type HostRequest =
   | { id: number; method: 'getPlugins' }
   | { id: number; method: 'getPluginStatus' }
   | { id: number; method: 'reloadPlugins' }
-  | { id: number; method: 'getCaptures'; query: string; rule?: string; source?: 'live' | 'imported'; unmatched?: boolean }
+  | { id: number; method: 'getCaptures'; query: string; rule?: string; source?: 'live' | 'imported'; unmatched?: boolean; package?: string }
   | { id: number; method: 'importCaptures'; content: string; filename?: string }
   | { id: number; method: 'getCapture'; id2: string }
   | { id: number; method: 'deleteCapture'; id2: string }
-  | { id: number; method: 'clearCaptures'; source?: 'live' | 'imported' }
-  | { id: number; method: 'exportHar'; query: string; rule?: string; ids?: string[]; source?: 'live' | 'imported'; unmatched?: boolean }
+  | { id: number; method: 'clearCaptures'; source?: 'live' | 'imported'; package?: string }
+  | { id: number; method: 'exportHar'; query: string; rule?: string; ids?: string[]; source?: 'live' | 'imported'; unmatched?: boolean; package?: string }
   | { id: number; method: 'startProxy' }
   | { id: number; method: 'stopProxy' }
   | { id: number; method: 'setSystemProxy'; address: string | null }
@@ -124,6 +124,8 @@ export interface HostCapturesPayload {
   importedTotal?: number;
   importedMatching?: number;
   source?: 'live' | 'imported';
+  package?: string;
+  importTabs?: Array<{ name: string; count: number }>;
 }
 
 export interface HostImportResult {
@@ -134,6 +136,8 @@ export interface HostImportResult {
   total?: number;
   stored?: number;
   source?: string;
+  package?: string;
+  importTabs?: Array<{ name: string; count: number }>;
 }
 
 export interface HostOperatorsPayload {

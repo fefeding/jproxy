@@ -195,17 +195,30 @@ export class CaptureStore {
    * 按关键字与结构化字段过滤（见 parseCaptureFilter）；原有纯关键字行为保持不变。
    * rule 为规则原文时只保留命中该规则的记录（按 raw 精确匹配，避免同名子串误伤）。
    */
-  filter(query: string, limit = 200, rule?: string, unmatched = false): RequestContext[] {
+  filter(query: string, limit = 200, rule?: string, unmatched = false, importSource?: string): RequestContext[] {
     const targetRule = rule?.trim();
+    const targetImport = importSource?.trim();
     return filterCaptureItems(
       this.items.filter((ctx) => {
         if (targetRule) return ctx.matchedRules.some((matched) => matched.raw === targetRule);
         if (unmatched) return ctx.matchedRules.length === 0;
+        if (targetImport) return (ctx.importSource || 'imported') === targetImport;
         return true;
       }),
       query,
       limit
     );
+  }
+
+  /** 已导入抓包按包（文件名）分组统计，供抓包页导入 TAB 使用（保持首次导入顺序）。 */
+  importPackages(): Array<{ name: string; count: number }> {
+    const counts = new Map<string, number>();
+    for (const ctx of this.items) {
+      if (!ctx.imported) continue;
+      const name = ctx.importSource || 'imported';
+      counts.set(name, (counts.get(name) || 0) + 1);
+    }
+    return Array.from(counts.entries()).map(([name, count]) => ({ name, count }));
   }
 
   /** 按当前查询统计命中规则分布，供抓包页规则 TAB 使用（不受 rule 过滤影响）。 */
@@ -238,6 +251,20 @@ export class CaptureStore {
   /** 按 id 列表取回抓包（保持传入顺序，忽略已淘汰的 id） */
   pick(ids: string[]): RequestContext[] {
     return ids.map((id) => this.index.get(id)).filter((ctx): ctx is RequestContext => !!ctx);
+  }
+
+  /** 批量删除满足条件的抓包，仅触发一次变更通知；返回删除数量。 */
+  removeWhere(predicate: (ctx: RequestContext) => boolean): number {
+    let removed = 0;
+    for (let index = this.items.length - 1; index >= 0; index -= 1) {
+      const ctx = this.items[index];
+      if (!predicate(ctx)) continue;
+      this.items.splice(index, 1);
+      this.index.delete(ctx.id);
+      removed += 1;
+    }
+    if (removed) this.notify('remove');
+    return removed;
   }
 
   remove(id: string): boolean {

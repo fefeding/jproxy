@@ -168,30 +168,75 @@ describe('ManageServer capture import API', () => {
         body: JSON.stringify({ content: harOf([sampleEntry]), filename: 'other.har' })
       });
       expect(imported.status).toBe(200);
-      const payload = (await imported.json()) as { imported: number; skipped: number; format: string };
-      expect(payload).toMatchObject({ imported: 1, skipped: 0, format: 'har' });
+      const payload = (await imported.json()) as {
+        imported: number;
+        skipped: number;
+        format: string;
+        package: string;
+        importTabs: Array<{ name: string; count: number }>;
+      };
+      expect(payload).toMatchObject({ imported: 1, skipped: 0, format: 'har', package: 'other.har' });
+      expect(payload.importTabs).toEqual([{ name: 'other.har', count: 1 }]);
       expect(server.importedCaptures.size).toBe(1);
       expect(captures.size).toBe(0);
 
-      const live = (await (await fetch(`${base}/api/captures`)).json()) as { items: unknown[]; importedTotal: number };
+      const live = (await (await fetch(`${base}/api/captures`)).json()) as {
+        items: unknown[];
+        importedTotal: number;
+        importTabs: Array<{ name: string; count: number }>;
+      };
       expect(live.items).toHaveLength(0);
       expect(live.importedTotal).toBe(1);
+      expect(live.importTabs).toEqual([{ name: 'other.har', count: 1 }]);
 
-      const importedList = (await (await fetch(`${base}/api/captures?source=imported`)).json()) as {
+      const importedList = (await (await fetch(`${base}/api/captures?source=imported&package=other.har`)).json()) as {
         total: number;
         items: Array<{ id: string; imported: boolean; importSource: string }>;
         source: string;
+        package: string;
+        importTabs: Array<{ name: string; count: number }>;
       };
       expect(importedList.source).toBe('imported');
+      expect(importedList.package).toBe('other.har');
+      expect(importedList.importTabs).toEqual([{ name: 'other.har', count: 1 }]);
       expect(importedList.items[0]).toMatchObject({ imported: true, importSource: 'other.har' });
 
-      const detail = await (await fetch(`${base}/api/captures/${importedList.items[0].id}`)).json();
+      // 不同包各自一个 TAB；同名包重复导入覆盖旧内容而不是追加
+      const second = await fetch(`${base}/api/captures/import`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: harOf([sampleEntry, sampleEntry]), filename: 'second.har' })
+      });
+      expect(((await second.json()) as { imported: number }).imported).toBe(2);
+      const renamed = await fetch(`${base}/api/captures/import`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ content: harOf([sampleEntry]), filename: 'other.har' })
+      });
+      expect(((await renamed.json()) as { importTabs: Array<{ name: string; count: number }> }).importTabs).toEqual([
+        { name: 'second.har', count: 2 },
+        { name: 'other.har', count: 1 }
+      ]);
+      expect(server.importedCaptures.size).toBe(3);
+
+      const onlySecond = (await (await fetch(`${base}/api/captures?source=imported&package=second.har`)).json()) as {
+        items: Array<{ id: string }>;
+      };
+      expect(onlySecond.items).toHaveLength(2);
+
+      const currentOther = (await (await fetch(`${base}/api/captures?source=imported&package=other.har`)).json()) as {
+        items: Array<{ id: string }>;
+      };
+      const detail = await (await fetch(`${base}/api/captures/${currentOther.items[0].id}`)).json();
       expect(detail).toMatchObject({ imported: true, importSource: 'other.har', statusCode: 201 });
 
-      const har = await (await fetch(`${base}/api/export?source=imported`)).json();
-      expect(har.log.entries).toHaveLength(1);
+      const har = await (await fetch(`${base}/api/export?source=imported&package=second.har`)).json();
+      expect(har.log.entries).toHaveLength(2);
       expect(har.log.entries[0].request.url).toBe('https://api.example.com/v1/items?x=1');
 
+      // 清空单个导入包只移除该包
+      await fetch(`${base}/api/captures?source=imported&package=second.har`, { method: 'DELETE' });
+      expect(server.importedCaptures.size).toBe(1);
       // 清空实时抓包不影响导入记录
       await fetch(`${base}/api/captures`, { method: 'DELETE' });
       expect(server.importedCaptures.size).toBe(1);

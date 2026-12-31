@@ -167,7 +167,10 @@ input.field:focus{border-color:var(--jp-accent)}
 .simple-values p{margin:0 0 8px}
 .simple-values textarea{width:100%;min-height:120px;padding:10px;border-radius:7px;border:1px solid var(--jp-border);background:var(--jp-editor-bg);color:var(--jp-fg);font:12.5px/20px var(--jp-mono);resize:vertical;outline:none}
 /* 抓包页 */
-.capture-tabs{display:flex;align-items:center;gap:4px;padding:6px 14px 0;border-bottom:1px solid var(--jp-border);background:var(--jp-panel);overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;flex:none}
+.capture-tab-bar{display:flex;align-items:center;gap:8px;padding:6px 14px 0;border-bottom:1px solid var(--jp-border);background:var(--jp-panel);flex:none}
+.capture-tabs{display:flex;align-items:center;gap:4px;flex:1;min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;padding-bottom:0}
+.tab-group-toggle{flex:none;margin-bottom:4px;font-size:11.5px}
+.tab-group-toggle.active{border-color:var(--jp-accent);background:var(--jp-accent-soft);color:var(--jp-accent)}
 .capture-tabs button{display:inline-flex;align-items:center;gap:6px;max-width:260px;padding:6px 12px 7px;background:none;border:1px solid transparent;border-bottom:2px solid transparent;border-radius:6px 6px 0 0;color:var(--jp-muted);cursor:pointer;font-size:12.5px;font-weight:500;white-space:nowrap;flex:0 0 auto}
 .capture-tabs button:hover{color:var(--jp-fg);background:var(--jp-panel-2)}
 .capture-tabs button.active{color:var(--jp-fg);border-bottom-color:var(--jp-accent);background:var(--jp-panel-2)}

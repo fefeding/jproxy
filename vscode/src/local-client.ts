@@ -112,7 +112,7 @@ export class LocalClient {
     query = '',
     limit = 200,
     rule?: string,
-    options?: { source?: 'live' | 'imported'; unmatched?: boolean }
+    options?: { source?: 'live' | 'imported'; unmatched?: boolean; package?: string }
   ): Promise<{
     total: number;
     items: unknown[];
@@ -122,12 +122,15 @@ export class LocalClient {
     importedTotal?: number;
     importedMatching?: number;
     source?: 'live' | 'imported';
+    package?: string;
+    importTabs?: Array<{ name: string; count: number }>;
   }> {
     const search = new URLSearchParams();
     if (query) search.set('q', query);
     if (rule) search.set('rule', rule);
     if (options?.source === 'imported') search.set('source', 'imported');
     if (options?.unmatched) search.set('unmatched', '1');
+    if (options?.package) search.set('package', options.package);
     search.set('limit', String(limit));
     return this.call('GET', `/api/captures?${search.toString()}`);
   }
@@ -140,11 +143,15 @@ export class LocalClient {
     await this.call('DELETE', `/api/captures/${encodeURIComponent(id)}`);
   }
 
-  async clearCaptures(source?: 'live' | 'imported'): Promise<void> {
-    await this.call('DELETE', `/api/captures${source === 'imported' ? '?source=imported' : ''}`);
+  async clearCaptures(source?: 'live' | 'imported', pkg?: string): Promise<void> {
+    const params = new URLSearchParams();
+    if (source === 'imported') params.set('source', 'imported');
+    if (pkg) params.set('package', pkg);
+    const suffix = params.toString();
+    await this.call('DELETE', `/api/captures${suffix ? `?${suffix}` : ''}`);
   }
 
-  importCaptures(content: string, filename?: string): Promise<{ imported: number; skipped?: number; format?: string; total?: number; stored?: number }> {
+  importCaptures(content: string, filename?: string): Promise<{ imported: number; skipped?: number; format?: string; total?: number; stored?: number; source?: string; package?: string; importTabs?: Array<{ name: string; count: number }> }> {
     return this.call('POST', '/api/captures/import', { content, ...(filename ? { filename } : {}) });
   }
 
@@ -152,7 +159,7 @@ export class LocalClient {
     query = '',
     rule?: string,
     ids?: string[],
-    options?: { source?: 'live' | 'imported'; unmatched?: boolean }
+    options?: { source?: 'live' | 'imported'; unmatched?: boolean; package?: string }
   ): Promise<string> {
     const search = new URLSearchParams();
     if (query) search.set('q', query);
@@ -160,6 +167,7 @@ export class LocalClient {
     if (ids?.length) search.set('ids', ids.join(','));
     if (options?.source === 'imported') search.set('source', 'imported');
     if (options?.unmatched) search.set('unmatched', '1');
+    if (options?.package) search.set('package', options.package);
     const suffix = search.toString();
     const response = await this.request('GET', `/api/export${suffix ? `?${suffix}` : ''}`);
     if (response.status < 200 || response.status >= 300) throw new Error(response.text.slice(0, 200));

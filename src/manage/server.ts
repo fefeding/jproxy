@@ -392,24 +392,30 @@ export class ManageServer implements ProxyHandle {
       if (pathname === '/api/captures') {
         if (req.method === 'DELETE') {
           const imported = searchParams.get('source') === 'imported';
-          if (imported) this.importedCaptures.clear();
-          else this.options.captures.clear();
-          return sendJson(res, 200, { ok: true, source: imported ? 'imported' : 'live' });
+          const pkg = searchParams.get('package') || '';
+          if (imported) {
+            if (pkg) this.importedCaptures.removeWhere((ctx) => (ctx.importSource || 'imported') === pkg);
+            else this.importedCaptures.clear();
+          } else this.options.captures.clear();
+          return sendJson(res, 200, { ok: true, source: imported ? 'imported' : 'live', package: pkg || undefined });
         }
         if (req.method === 'GET') {
           const query = searchParams.get('q') || '';
           const rule = searchParams.get('rule') || undefined;
           const unmatched = searchParams.get('unmatched') === '1';
           const imported = searchParams.get('source') === 'imported';
+          const pkg = searchParams.get('package') || '';
           const limit = clampLimit(searchParams.get('limit'), 200, 500);
           const store = imported ? this.importedCaptures : this.options.captures;
-          const list = store.filter(query, limit, rule, unmatched).map(captureToSummary);
+          const list = store.filter(query, limit, rule, unmatched, imported ? pkg : undefined).map(captureToSummary);
           const liveFacets = this.options.captures.facets(query);
           const importFacets = this.importedCaptures.facets(query);
           return sendJson(res, 200, {
             total: store.size,
             items: list,
             source: imported ? 'imported' : 'live',
+            package: imported ? pkg || undefined : undefined,
+            importTabs: this.importedCaptures.importPackages(),
             ruleFacets: liveFacets.rules,
             unmatched: liveFacets.unmatched,
             liveMatching: liveFacets.total,
@@ -434,15 +440,19 @@ export class ManageServer implements ProxyHandle {
         const wrapper = isObject && typeof record.content === 'string' &&
           !('log' in record) && !('entries' in record) && !('url' in record) && !('method' in record);
         const content = wrapper ? String(record.content) : raw;
-        const filename = wrapper && typeof record.filename === 'string'
-          ? record.filename
+        const stampName = new Date().toISOString().replace(/[:.]/g, '-');
+        const filename = wrapper && typeof record.filename === 'string' && record.filename.trim()
+          ? record.filename.trim()
           : searchParams.get('filename') || '';
+        const packageName = filename || `import-${stampName}`;
         let result;
         try {
-          result = parseCaptureImport(content, { source: filename || 'imported' });
+          result = parseCaptureImport(content, { source: packageName });
         } catch (err) {
           return sendJson(res, 400, { message: (err as Error).message });
         }
+        // 同名包重复导入时覆盖旧记录，保证每个包一个 TAB 且内容最新
+        this.importedCaptures.removeWhere((ctx) => (ctx.importSource || 'imported') === packageName);
         for (const ctx of result.captures) this.importedCaptures.push(ctx);
         return sendJson(res, 200, {
           ok: true,
@@ -450,8 +460,10 @@ export class ManageServer implements ProxyHandle {
           imported: result.captures.length,
           total: result.total,
           skipped: result.skipped,
-          source: filename || 'imported',
-          stored: this.importedCaptures.size
+          source: packageName,
+          package: packageName,
+          stored: this.importedCaptures.size,
+          importTabs: this.importedCaptures.importPackages()
         });
       }
 
@@ -591,9 +603,12 @@ export class ManageServer implements ProxyHandle {
         const rule = searchParams.get('rule') || undefined;
         const unmatched = searchParams.get('unmatched') === '1';
         const imported = searchParams.get('source') === 'imported';
+        const pkg = searchParams.get('package') || '';
         const store = imported ? this.importedCaptures : this.options.captures;
         const ids = (searchParams.get('ids') || '').split(',').filter(Boolean);
-        const list = ids.length ? store.pick(ids) : store.filter(query, 500, rule, unmatched);
+        const list = ids.length
+          ? store.pick(ids)
+          : store.filter(query, 500, rule, unmatched, imported ? pkg : undefined);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         return sendDownload(res, `jproxy-${stamp}.har`, await toHarAsync(list, undefined, ids.length > 0));
       }

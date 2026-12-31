@@ -104,6 +104,8 @@ type ResultOf<M extends HostRequest['method']> = M extends 'getStatus'
                     importedTotal?: number;
                     importedMatching?: number;
                     source?: 'live' | 'imported';
+                    package?: string;
+                    importTabs?: Array<{ name: string; count: number }>;
                   }
                 : M extends 'importCaptures'
                   ? CaptureImportResult
@@ -185,18 +187,26 @@ const transport: ConsoleTransport = {
   reloadPlugins: async () => {
     await call({ method: 'reloadPlugins' });
   },
-  getCaptures: (query, rule, source, unmatched) =>
-    call({ method: 'getCaptures', query, rule, source, unmatched }),
+  getCaptures: (query, rule, source, unmatched, pkg) =>
+    call({ method: 'getCaptures', query, rule, source, unmatched, package: pkg }),
   importCaptures: (content, filename) => call({ method: 'importCaptures', content, filename }),
   getCapture: (id) => call({ method: 'getCapture', id2: id }),
   deleteCapture: async (id) => {
     await call({ method: 'deleteCapture', id2: id });
   },
-  clearCaptures: async (source) => {
-    await call({ method: 'clearCaptures', source });
+  clearCaptures: async (source, pkg) => {
+    await call({ method: 'clearCaptures', source, package: pkg });
   },
   exportHar: async (query, rule, ids, options) => {
-    const text = await call({ method: 'exportHar', query, rule, ids, source: options?.source, unmatched: options?.unmatched });
+    const text = await call({
+      method: 'exportHar',
+      query,
+      rule,
+      ids,
+      source: options?.source,
+      unmatched: options?.unmatched,
+      package: options?.package
+    });
     return new Blob([text], { type: 'application/json' });
   },
   setSystemProxy: async (address) => {

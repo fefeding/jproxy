@@ -230,7 +230,8 @@ async function captureList(
   limit: number,
   rule?: string,
   source: 'live' | 'imported' = 'live',
-  unmatched = false
+  unmatched = false,
+  pkg?: string
 ): Promise<{
   total: number;
   items: CaptureSummary[];
@@ -240,9 +241,11 @@ async function captureList(
   importedTotal?: number;
   importedMatching?: number;
   source?: 'live' | 'imported';
+  package?: string;
+  importTabs?: Array<{ name: string; count: number }>;
 }> {
   if (sharedClient) {
-    const data = await sharedClient.getCaptures('', limit, rule, { source, unmatched });
+    const data = await sharedClient.getCaptures('', limit, rule, { source, unmatched, package: pkg });
     return {
       total: data.total,
       items: data.items as CaptureSummary[],
@@ -251,7 +254,9 @@ async function captureList(
       ...(typeof data.liveMatching === 'number' ? { liveMatching: data.liveMatching } : {}),
       ...(typeof data.importedTotal === 'number' ? { importedTotal: data.importedTotal } : {}),
       ...(typeof data.importedMatching === 'number' ? { importedMatching: data.importedMatching } : {}),
-      source
+      ...(Array.isArray(data.importTabs) ? { importTabs: data.importTabs } : {}),
+      source,
+      ...(pkg ? { package: pkg } : {})
     };
   }
   const store = source === 'imported' ? importedCaptures : captures;
@@ -259,13 +264,15 @@ async function captureList(
   const importFacets = importedCaptures.facets('');
   return {
     total: store.size,
-    items: store.filter('', limit, rule, unmatched).map(captureToSummary),
+    items: store.filter('', limit, rule, unmatched, source === 'imported' ? pkg : undefined).map(captureToSummary),
     ruleFacets: liveFacets.rules,
     unmatched: liveFacets.unmatched,
     liveMatching: liveFacets.total,
     importedTotal: importedCaptures.size,
     importedMatching: importFacets.total,
-    source
+    importTabs: importedCaptures.importPackages(),
+    source,
+    ...(pkg ? { package: pkg } : {})
   };
 }
 
@@ -978,7 +985,8 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
     case 'getCaptures':
       return client.getCaptures(request.query, 200, request.rule, {
         source: request.source,
-        unmatched: request.unmatched
+        unmatched: request.unmatched,
+        package: request.package
       });
     case 'importCaptures': {
       const result = await client.importCaptures(request.content, request.filename);
@@ -993,14 +1001,15 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
       return result ?? { ok: true };
     }
     case 'clearCaptures': {
-      const result = await client.clearCaptures(request.source);
+      const result = await client.clearCaptures(request.source, request.package);
       postCaptures();
       return result ?? { ok: true };
     }
     case 'exportHar':
       return client.exportHar(request.query, request.rule, request.ids, {
         source: request.source,
-        unmatched: request.unmatched
+        unmatched: request.unmatched,
+        package: request.package
       });
     case 'startProxy':
       return statusPayload();
@@ -1079,9 +1088,11 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       return { ...result.report, plugins: result.plugins };
     }
     case 'getCaptures':
-      return captureList(200, request.rule, request.source, request.unmatched);
+      return captureList(200, request.rule, request.source, request.unmatched, request.package);
     case 'importCaptures': {
-      const result = parseCaptureImport(request.content, { source: request.filename || 'imported' });
+      const packageName = request.filename?.trim() || `import-${Date.now()}`;
+      const result = parseCaptureImport(request.content, { source: packageName });
+      importedCaptures.removeWhere((ctx) => (ctx.importSource || 'imported') === packageName);
       for (const ctx of result.captures) importedCaptures.push(ctx);
       postCaptures();
       return {
@@ -1090,8 +1101,10 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
         imported: result.captures.length,
         total: result.total,
         skipped: result.skipped,
-        source: request.filename || 'imported',
-        stored: importedCaptures.size
+        source: packageName,
+        package: packageName,
+        stored: importedCaptures.size,
+        importTabs: importedCaptures.importPackages()
       };
     }
     case 'getCapture': {
@@ -1156,8 +1169,15 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       return { ok: true };
     }
     case 'clearCaptures': {
-      if (request.source === 'imported') importedCaptures.clear();
-      else captures.clear();
+      if (request.source === 'imported') {
+        if (request.package) {
+          importedCaptures.removeWhere((ctx) => (ctx.importSource || 'imported') === request.package);
+        } else {
+          importedCaptures.clear();
+        }
+      } else {
+        captures.clear();
+      }
       postCaptures();
       return { ok: true };
     }
@@ -1166,7 +1186,7 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       return toHarAsync(
         request.ids?.length
           ? store.pick(request.ids)
-          : store.filter(request.query, 500, request.rule, !!request.unmatched),
+          : store.filter(request.query, 500, request.rule, !!request.unmatched, request.source === 'imported' ? request.package : undefined),
         undefined,
         !!request.ids?.length
       );

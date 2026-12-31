@@ -79,6 +79,11 @@ export interface CaptureRuleFacet {
   count: number;
 }
 
+export interface CaptureImportTab {
+  name: string;
+  count: number;
+}
+
 export interface CaptureListResult {
   total: number;
   items: CaptureSummary[];
@@ -90,6 +95,9 @@ export interface CaptureListResult {
   importedTotal?: number;
   importedMatching?: number;
   source?: CaptureSource;
+  package?: string;
+  /** 已导入的包列表（每个包一个 TAB，名称为包名/文件名） */
+  importTabs?: CaptureImportTab[];
 }
 
 export interface CaptureImportResult {
@@ -100,6 +108,8 @@ export interface CaptureImportResult {
   total?: number;
   stored?: number;
   source?: string;
+  package?: string;
+  importTabs?: CaptureImportTab[];
   message?: string;
 }
 
@@ -225,13 +235,13 @@ export interface ConsoleTransport {
   getPlugins(): Promise<PluginInfo[]>;
   getPluginStatus?(): Promise<PluginStatus>;
   reloadPlugins?(): Promise<void>;
-  getCaptures(query: string, rule?: string, source?: CaptureSource, unmatched?: boolean): Promise<CaptureListResult>;
+  getCaptures(query: string, rule?: string, source?: CaptureSource, unmatched?: boolean, pkg?: string): Promise<CaptureListResult>;
   getCapture(id: string): Promise<CaptureDetail>;
   deleteCapture(id: string): Promise<void>;
-  clearCaptures(source?: CaptureSource): Promise<void>;
+  clearCaptures(source?: CaptureSource, pkg?: string): Promise<void>;
   /** 导入外部抓包（HAR 1.2 / jProxy JSON 文本），返回导入条数 */
   importCaptures?(content: string, filename?: string): Promise<CaptureImportResult>;
-  exportHar(query: string, rule?: string, ids?: string[], options?: { source?: CaptureSource; unmatched?: boolean }): Promise<Blob>;
+  exportHar(query: string, rule?: string, ids?: string[], options?: { source?: CaptureSource; unmatched?: boolean; package?: string }): Promise<Blob>;
   setSystemProxy?(address: string | null): Promise<void>;
   getCaInfo?(): Promise<CaInfo>;
   installCa?(): Promise<CaInstallResult | void>;
@@ -375,7 +385,7 @@ function captureQuery(
   query: string,
   rule?: string,
   ids?: string[],
-  options?: { source?: CaptureSource; unmatched?: boolean }
+  options?: { source?: CaptureSource; unmatched?: boolean; package?: string }
 ): string {
   const params = new URLSearchParams();
   if (query) params.set('q', query);
@@ -383,6 +393,7 @@ function captureQuery(
   if (ids?.length) params.set('ids', ids.join(','));
   if (options?.source === 'imported') params.set('source', 'imported');
   if (options?.unmatched) params.set('unmatched', '1');
+  if (options?.source === 'imported' && options.package) params.set('package', options.package);
   return params.toString();
 }
 
@@ -434,12 +445,17 @@ export function createFetchTransport(): ConsoleTransport {
     reloadPlugins: async () => {
       await json('/api/plugins/reload', jsonInit('POST', {}));
     },
-    getCaptures: (query, rule, source, unmatched) =>
-      json(`/api/captures?${captureQuery(query, rule, undefined, { source, unmatched })}`),
+    getCaptures: (query, rule, source, unmatched, pkg) =>
+      json(`/api/captures?${captureQuery(query, rule, undefined, { source, unmatched, package: pkg })}`),
     getCapture: (id) => json(`/api/captures/${id}`),
     deleteCapture: async (id) => json(`/api/captures/${id}`, jsonInit('DELETE')),
-    clearCaptures: async (source) =>
-      json(`/api/captures${source === 'imported' ? '?source=imported' : ''}`, jsonInit('DELETE')),
+    clearCaptures: async (source, pkg) => {
+      const params = new URLSearchParams();
+      if (source === 'imported') params.set('source', 'imported');
+      if (pkg) params.set('package', pkg);
+      const suffix = params.toString();
+      await json(`/api/captures${suffix ? `?${suffix}` : ''}`, jsonInit('DELETE'));
+    },
     importCaptures: async (content, filename) =>
       json('/api/captures/import', jsonInit('POST', { content, filename })),
     exportHar: async (query, rule, ids, options) => {
@@ -710,13 +726,15 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   let ruleOptions: RuleOption[] = [];
   let selectedRule = '';
   let captureSource: CaptureSource = 'live';
+  let capturePackage = '';
   let selectedUnmatched = false;
+  let captureTabMode: 'all' | 'rules' = storageGet('jproxy.captureTabGroup') === 'rules' ? 'rules' : 'all';
   let activeCaptureTab = 'all';
   let liveRuleFacets: CaptureRuleFacet[] = [];
   let liveUnmatchedCount = 0;
   let liveMatching = 0;
   let importedTotal = 0;
-  let importedMatching = 0;
+  let importTabs: CaptureImportTab[] = [];
   let captureColumns = loadCaptureColumns();
   let paused = readPausePreference();
   let liveEvents = false;
@@ -1242,34 +1260,80 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     'captures.title', columnsBtn, searchInput, filterToggleBtn, pauseBtn, importBtn, exportToggleBtn, clearBtn
   ));
 
-  // 抓包 TAB：按命中规则分组 + 未命中 + 导入（外部 HAR/JSON 抓包）
+  // 抓包 TAB：默认只有「全部」；可切换为按命中规则分组（未命中 + 规则 TAB），导入包各自一个 TAB
+  const captureTabBar = el('div', 'capture-tab-bar');
   const captureTabs = el('div', 'capture-tabs');
-  capturesView.appendChild(captureTabs);
+  const tabGroupToggle = el('button', 'btn sm tab-group-toggle', t('captures.groupByRule')) as HTMLButtonElement;
+  tabGroupToggle.title = t('captures.groupByRuleHint');
+  tabGroupToggle.setAttribute('data-i18n-title', 'captures.groupByRuleHint');
+  tabGroupToggle.addEventListener('click', () => setCaptureTabMode(captureTabMode === 'rules' ? 'all' : 'rules'));
+  captureTabBar.append(captureTabs, tabGroupToggle);
+  capturesView.appendChild(captureTabBar);
   let importBusy = false;
 
-  function parseCaptureTab(key: string): { source: CaptureSource; rule: string; unmatched: boolean } {
-    if (key === 'imported') return { source: 'imported', rule: '', unmatched: false };
-    if (key === 'unmatched') return { source: 'live', rule: '', unmatched: true };
-    if (key.startsWith('rule:')) return { source: 'live', rule: key.slice(5), unmatched: false };
-    return { source: 'live', rule: '', unmatched: false };
+  function parseCaptureTab(key: string): { source: CaptureSource; rule: string; unmatched: boolean; package: string } {
+    if (key.startsWith('import:')) return { source: 'imported', rule: '', unmatched: false, package: key.slice(7) };
+    if (key === 'unmatched') return { source: 'live', rule: '', unmatched: true, package: '' };
+    if (key.startsWith('rule:')) return { source: 'live', rule: key.slice(5), unmatched: false, package: '' };
+    return { source: 'live', rule: '', unmatched: false, package: '' };
+  }
+
+  /** 当前模式下实时抓包的默认 TAB：全部模式=全部；规则模式=首个规则（无则未命中） */
+  function defaultLiveTabKey(): string {
+    if (captureTabMode === 'all') return 'all';
+    return liveRuleFacets.length ? `rule:${liveRuleFacets[0].rule}` : 'unmatched';
+  }
+
+  function setCaptureTabMode(mode: 'all' | 'rules'): void {
+    if (captureTabMode === mode) return;
+    captureTabMode = mode;
+    storageSet('jproxy.captureTabGroup', mode);
+    syncTabGroupToggle();
+    if (captureSource === 'imported') {
+      renderCaptureTabs();
+      return;
+    }
+    if (mode === 'all') {
+      if (activeCaptureTab !== 'all') selectCaptureTab('all');
+      else renderCaptureTabs();
+    } else {
+      const target = defaultLiveTabKey();
+      if (activeCaptureTab !== target) selectCaptureTab(target);
+      else renderCaptureTabs();
+    }
+  }
+
+  function syncTabGroupToggle(): void {
+    tabGroupToggle.classList.toggle('active', captureTabMode === 'rules');
+    tabGroupToggle.textContent = t(captureTabMode === 'rules' ? 'captures.groupByRuleOn' : 'captures.groupByRule');
+    tabGroupToggle.title = t('captures.groupByRuleHint');
   }
 
   function renderCaptureTabs(): void {
     captureTabs.innerHTML = '';
-    const tabs: Array<{ key: string; label: string; title?: string; count?: number; accent?: boolean }> = [
-      { key: 'all', label: t('captures.tabAll'), count: liveMatching }
-    ];
-    for (const facet of liveRuleFacets) {
-      tabs.push({ key: `rule:${facet.rule}`, label: facet.rule, title: facet.rule, count: facet.count });
-    }
-    if (liveUnmatchedCount > 0 || activeCaptureTab === 'unmatched') {
+    const tabs: Array<{ key: string; label: string; title?: string; count?: number; imported?: boolean }> = [];
+    if (captureTabMode === 'all') {
+      tabs.push({ key: 'all', label: t('captures.tabAll'), count: liveMatching });
+    } else {
+      for (const facet of liveRuleFacets) {
+        tabs.push({ key: `rule:${facet.rule}`, label: facet.rule, title: facet.rule, count: facet.count });
+      }
       tabs.push({ key: 'unmatched', label: t('captures.tabUnmatched'), count: liveUnmatchedCount });
     }
-    tabs.push({ key: 'imported', label: t('captures.tabImported'), title: t('captures.tabImportedHint'), count: importedMatching });
+    // 每个导入包（文件名）一个 TAB；未导入前不显示
+    for (const pkg of importTabs) {
+      tabs.push({
+        key: `import:${pkg.name}`,
+        label: pkg.name,
+        title: `${t('captures.tabImportedHint')} · ${pkg.name}`,
+        count: pkg.count,
+        imported: true
+      });
+    }
     // 当前激活的规则 TAB 即使没有命中记录也保留，避免清空/过滤后 TAB 消失导致上下文丢失
-    if (activeCaptureTab.startsWith('rule:') && !tabs.some((tab) => tab.key === activeCaptureTab)) {
+    if (captureTabMode === 'rules' && activeCaptureTab.startsWith('rule:') && !tabs.some((tab) => tab.key === activeCaptureTab)) {
       const rule = activeCaptureTab.slice(5);
-      tabs.splice(1, 0, { key: activeCaptureTab, label: rule, title: rule, count: 0 });
+      tabs.splice(0, 0, { key: activeCaptureTab, label: rule, title: rule, count: 0 });
     }
     for (const tab of tabs) {
       const button = el('button', tab.key === activeCaptureTab ? 'active' : undefined) as HTMLButtonElement;
@@ -1277,26 +1341,32 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       if (tab.title) button.title = tab.title;
       button.append(label);
       if (typeof tab.count === 'number') button.append(el('span', 'capture-tab-count', String(tab.count)));
-      if (tab.key === 'imported') button.classList.add('imported');
+      if (tab.imported) button.classList.add('imported');
       button.addEventListener('click', () => {
         if (activeCaptureTab === tab.key) return;
         selectCaptureTab(tab.key);
       });
       captureTabs.appendChild(button);
     }
+    syncTabGroupToggle();
   }
 
-  function selectCaptureTab(key: string): void {
-    clearCaptureSelection();
+  function applyTabSelection(key: string): void {
     activeCaptureTab = key;
     const next = parseCaptureTab(key);
     captureSource = next.source;
+    capturePackage = next.package;
     selectedRule = next.rule;
     selectedUnmatched = next.unmatched;
     selectedId = undefined;
     currentDetail = undefined;
     detailTab = 'general';
     detailBodyExpanded = false;
+  }
+
+  function selectCaptureTab(key: string): void {
+    clearCaptureSelection();
+    applyTabSelection(key);
     syncClearButton();
     renderDetail();
     renderCaptureTabs();
@@ -1304,8 +1374,9 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   }
 
   function syncClearButton(): void {
-    clearBtn.title = t(captureSource === 'imported' ? 'captures.clearImportedShortcut' : 'captures.clearShortcut');
-    clearBtn.setAttribute('data-i18n-title', captureSource === 'imported' ? 'captures.clearImportedShortcut' : 'captures.clearShortcut');
+    const key = captureSource === 'imported' ? 'captures.clearImportedShortcut' : 'captures.clearShortcut';
+    clearBtn.title = t(key);
+    clearBtn.setAttribute('data-i18n-title', key);
   }
 
   async function importFiles(files: FileList | File[]): Promise<void> {
@@ -1320,6 +1391,7 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     importBtn.disabled = true;
     let imported = 0;
     let skipped = 0;
+    let lastPackage = '';
     const errors: string[] = [];
     try {
       for (const file of list) {
@@ -1328,6 +1400,13 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
           const result = await transport.importCaptures(content, file.name);
           imported += Number(result.imported || 0);
           skipped += Number(result.skipped || 0);
+          if (Array.isArray(result.importTabs)) importTabs = result.importTabs;
+          if (Number(result.imported || 0) > 0) {
+            lastPackage = result.package || result.source || file.name;
+            if (lastPackage && !importTabs.some((tab) => tab.name === lastPackage)) {
+              importTabs = [...importTabs, { name: lastPackage, count: Number(result.imported || 0) }];
+            }
+          }
         } catch (err) {
           errors.push(`${file.name}: ${(err as Error).message}`);
         }
@@ -1337,7 +1416,8 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
           n: imported,
           skippedText: skipped > 0 ? t('captures.importSkipped', { n: skipped }) : ''
         }), 'ok');
-        selectCaptureTab('imported');
+        if (lastPackage) selectCaptureTab(`import:${lastPackage}`);
+        else void refreshCaptures();
       } else if (errors.length) {
         toast(errors[0], 'error');
       } else if (skipped > 0) {
@@ -1538,14 +1618,19 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
   const clearAllCaptures = async (): Promise<void> => {
     clearCaptureSelection();
     const clearing = captureSource;
-    await transport.clearCaptures(clearing);
+    const pkg = capturePackage;
+    await transport.clearCaptures(clearing, clearing === 'imported' ? pkg : undefined);
     selectedId = undefined;
     detailTab = 'general';
     detailBodyExpanded = false;
-    if (clearing === 'live' && activeCaptureTab !== 'all' && activeCaptureTab !== 'imported') {
-      activeCaptureTab = 'all';
-      selectedRule = '';
-      selectedUnmatched = false;
+    if (clearing === 'imported') {
+      // 当前导入包已清空，对应 TAB 消失，回到当前模式的默认实时 TAB
+      applyTabSelection(defaultLiveTabKey());
+      syncClearButton();
+      renderCaptureTabs();
+    } else if (captureTabMode === 'all' ? activeCaptureTab !== 'all' : activeCaptureTab !== 'unmatched') {
+      applyTabSelection(captureTabMode === 'all' ? 'all' : 'unmatched');
+      syncClearButton();
       renderCaptureTabs();
     }
     await refreshCaptures();
@@ -1599,7 +1684,8 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
     try {
       const blob = await transport.exportHar(composedCaptureQuery(), selectedRule, ids, {
         source: captureSource,
-        unmatched: selectedUnmatched
+        unmatched: selectedUnmatched,
+        package: captureSource === 'imported' ? capturePackage : undefined
       });
       downloadBlob(blob, stamp('har'));
     } catch (err) {
@@ -1771,15 +1857,43 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
       return;
     }
     try {
-      const data = await transport.getCaptures(composedCaptureQuery(), selectedRule, captureSource, selectedUnmatched);
+      const data = await transport.getCaptures(
+        composedCaptureQuery(),
+        selectedRule,
+        captureSource,
+        selectedUnmatched,
+        captureSource === 'imported' ? capturePackage : undefined
+      );
       captures = data.items;
+      if (Array.isArray(data.importTabs)) {
+        importTabs = data.importTabs;
+      } else if (captureSource === 'imported' && capturePackage) {
+        // 兼容未返回 importTabs 的宿主
+        importTabs = captures.length
+          ? [{ name: capturePackage, count: captures.length }]
+          : importTabs.filter((tab) => tab.name !== capturePackage);
+      }
+      // 当前导入包已被清空/删除时，TAB 消失并回到当前模式的默认实时 TAB
+      if (
+        captureSource === 'imported' &&
+        capturePackage &&
+        Array.isArray(data.importTabs) &&
+        !data.importTabs.some((tab) => tab.name === capturePackage) &&
+        !captures.length
+      ) {
+        applyTabSelection(defaultLiveTabKey());
+        syncClearButton();
+        renderCaptureTabs();
+        renderCaptureTable();
+        void refreshCaptures();
+        return;
+      }
       // 规则 TAB / 导入 TAB 计数：兼容旧宿主未返回 facets 的情况
       if (Array.isArray(data.ruleFacets)) {
         liveRuleFacets = data.ruleFacets;
         liveUnmatchedCount = Number(data.unmatched || 0);
         liveMatching = Number(data.liveMatching ?? captures.length);
         importedTotal = Number(data.importedTotal ?? importedTotal);
-        importedMatching = Number(data.importedMatching ?? importedTotal);
       } else {
         const rulesMap = new Map<string, number>();
         let unmatched = 0;
@@ -1793,13 +1907,14 @@ export function mountConsole(root: HTMLElement, options: ConsoleAppOptions): { d
         liveRuleFacets = Array.from(rulesMap.entries()).map(([rule, count]) => ({ rule, count }));
         liveUnmatchedCount = unmatched;
         liveMatching = captures.length;
-        if (captureSource === 'imported') {
-          importedTotal = data.total;
-          importedMatching = captures.length;
-        } else {
-          importedTotal = Number(data.importedTotal || importedTotal);
-          importedMatching = importedTotal;
-        }
+        if (captureSource === 'imported') importedTotal = data.total;
+        else importedTotal = Number(data.importedTotal || importedTotal);
+      }
+      // 规则模式且当前仍停留在「全部」（如上次会话保存为按规则模式）时，切到默认规则/未命中 TAB
+      if (captureTabMode === 'rules' && captureSource === 'live' && activeCaptureTab === 'all') {
+        const target = defaultLiveTabKey();
+        selectCaptureTab(target);
+        return;
       }
       renderCaptureTabs();
       renderCaptureTable();
