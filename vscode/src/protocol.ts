@@ -14,11 +14,14 @@ export type HostRequest =
   | { id: number; method: 'testPattern'; pattern: string; url: string }
   | { id: number; method: 'getOperators' }
   | { id: number; method: 'getPlugins' }
-  | { id: number; method: 'getCaptures'; query: string; rule?: string }
+  | { id: number; method: 'getPluginStatus' }
+  | { id: number; method: 'reloadPlugins' }
+  | { id: number; method: 'getCaptures'; query: string; rule?: string; source?: 'live' | 'imported'; unmatched?: boolean }
+  | { id: number; method: 'importCaptures'; content: string; filename?: string }
   | { id: number; method: 'getCapture'; id2: string }
   | { id: number; method: 'deleteCapture'; id2: string }
-  | { id: number; method: 'clearCaptures' }
-  | { id: number; method: 'exportHar'; query: string; rule?: string; ids?: string[] }
+  | { id: number; method: 'clearCaptures'; source?: 'live' | 'imported' }
+  | { id: number; method: 'exportHar'; query: string; rule?: string; ids?: string[]; source?: 'live' | 'imported'; unmatched?: boolean }
   | { id: number; method: 'startProxy' }
   | { id: number; method: 'stopProxy' }
   | { id: number; method: 'setSystemProxy'; address: string | null }
@@ -69,7 +72,16 @@ export type WebviewMessage = HostRequest | WebviewLocale | WebviewReady | Webvie
 export type HostMessage = HostResponse | HostPush;
 
 /** 无参数方法名 */
-export type SimpleMethod = 'getStatus' | 'getRules' | 'getOperators' | 'getPlugins' | 'clearCaptures' | 'startProxy' | 'stopProxy';
+export type SimpleMethod =
+  | 'getStatus'
+  | 'getRules'
+  | 'getOperators'
+  | 'getPlugins'
+  | 'getPluginStatus'
+  | 'reloadPlugins'
+  | 'clearCaptures'
+  | 'startProxy'
+  | 'stopProxy';
 
 export interface HostStatus {
   running: boolean;
@@ -106,6 +118,22 @@ export interface HostRulesPayload {
 export interface HostCapturesPayload {
   total: number;
   items: CaptureSummary[];
+  ruleFacets?: Array<{ rule: string; count: number }>;
+  unmatched?: number;
+  liveMatching?: number;
+  importedTotal?: number;
+  importedMatching?: number;
+  source?: 'live' | 'imported';
+}
+
+export interface HostImportResult {
+  ok?: boolean;
+  imported: number;
+  skipped?: number;
+  format?: string;
+  total?: number;
+  stored?: number;
+  source?: string;
 }
 
 export interface HostOperatorsPayload {
@@ -116,6 +144,8 @@ export interface HostOperatorsPayload {
 export type HostPluginsPayload = Array<{
   name: string;
   version?: string;
+  description?: string;
+  source?: string;
   operators: string[];
   scripts: string[];
   ui?: { label?: string; title?: string; viewType?: string };

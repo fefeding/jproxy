@@ -80,7 +80,9 @@ MCP 工具已封装这些细节，优先使用 \`jproxy_*\` 工具；仅在需�
 | POST | /api/rules/validate | 校验规则文本 |
 | POST | /api/rules/test | 测试模式与 URL 匹配（body: {"pattern": "...", "url": "..."}） |
 | GET | /api/operators | 内置与自定义操作符 |
-| GET | /api/plugins | 已注册插件 |
+| GET | /api/plugins | 已注册插件（含来源与操作符） |
+| GET | /api/plugins/status | 插件目录、配置的条目与加载错误 |
+| POST | /api/plugins/reload | 重新加载插件并注入当前规则引擎 |
 | GET | /api/ca | CA 证书路径、信任状态与安装命令 |
 | GET | /api/events | SSE 实时抓包事件 |
 
@@ -353,8 +355,12 @@ export function createMcpHandler(options: McpServerOptions = {}): {
         }
 
         case 'jproxy_operators': {
-          const [operators, plugins] = await Promise.all([client.getOperators(), client.getPlugins()]);
-          return toolText({ ...operators, plugins });
+          const [operators, plugins, pluginStatus] = await Promise.all([
+            client.getOperators(),
+            client.getPlugins(),
+            client.getPluginStatus().catch(() => undefined)
+          ]);
+          return toolText({ ...operators, plugins, pluginStatus });
         }
 
         case 'jproxy_pause_captures': {

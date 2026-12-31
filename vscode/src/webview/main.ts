@@ -2,7 +2,7 @@ import { mountConsole } from '@jproxy/core/ui/console-app';
 import { consoleStyles, editorStyles } from '@jproxy/core/ui/styles';
 import { getLocale, subscribeLocale, t } from '@jproxy/core/ui/i18n';
 import { setHostTheme } from '@jproxy/core/ui/theme';
-import type { CaInfo, CaInstallResult, CaptureDetail, CaptureSummary, ConsoleTransport, OperatorRef, PluginInfo, RuleOption } from '@jproxy/core/ui/console-app';
+import type { CaInfo, CaInstallResult, CaptureDetail, CaptureImportResult, CaptureSummary, ConsoleTransport, OperatorRef, PluginInfo, PluginStatus, RuleOption } from '@jproxy/core/ui/console-app';
 import type { RuleValidation } from '@jproxy/core';
 import type { HostMessage, HostRequest, WebviewMessage } from '../protocol';
 
@@ -90,9 +90,24 @@ type ResultOf<M extends HostRequest['method']> = M extends 'getStatus'
             ? { builtin: OperatorRef[]; custom: string[] }
             : M extends 'getPlugins'
               ? PluginInfo[]
-              : M extends 'getCaptures'
-                ? { total: number; items: CaptureSummary[] }
-                : M extends 'getCapture'
+              : M extends 'getPluginStatus'
+                ? PluginStatus
+                : M extends 'reloadPlugins'
+                  ? PluginStatus & { plugins: PluginInfo[] }
+                  : M extends 'getCaptures'
+                ? {
+                    total: number;
+                    items: CaptureSummary[];
+                    ruleFacets?: Array<{ rule: string; count: number }>;
+                    unmatched?: number;
+                    liveMatching?: number;
+                    importedTotal?: number;
+                    importedMatching?: number;
+                    source?: 'live' | 'imported';
+                  }
+                : M extends 'importCaptures'
+                  ? CaptureImportResult
+                  : M extends 'getCapture'
                   ? CaptureDetail
                   : M extends 'exportHar'
                     ? string
@@ -166,16 +181,22 @@ const transport: ConsoleTransport = {
   testPattern: (pattern, url) => call({ method: 'testPattern', pattern, url }),
   getOperators: () => call({ method: 'getOperators' }),
   getPlugins: () => call({ method: 'getPlugins' }),
-  getCaptures: (query, rule) => call({ method: 'getCaptures', query, rule }),
+  getPluginStatus: () => call({ method: 'getPluginStatus' }),
+  reloadPlugins: async () => {
+    await call({ method: 'reloadPlugins' });
+  },
+  getCaptures: (query, rule, source, unmatched) =>
+    call({ method: 'getCaptures', query, rule, source, unmatched }),
+  importCaptures: (content, filename) => call({ method: 'importCaptures', content, filename }),
   getCapture: (id) => call({ method: 'getCapture', id2: id }),
   deleteCapture: async (id) => {
     await call({ method: 'deleteCapture', id2: id });
   },
-  clearCaptures: async () => {
-    await call({ method: 'clearCaptures' });
+  clearCaptures: async (source) => {
+    await call({ method: 'clearCaptures', source });
   },
-  exportHar: async (query, rule, ids) => {
-    const text = await call({ method: 'exportHar', query, rule, ids });
+  exportHar: async (query, rule, ids, options) => {
+    const text = await call({ method: 'exportHar', query, rule, ids, source: options?.source, unmatched: options?.unmatched });
     return new Blob([text], { type: 'application/json' });
   },
   setSystemProxy: async (address) => {

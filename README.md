@@ -18,7 +18,7 @@ The core is TypeScript. Transport uses Node's built-in `http`/`https`/`tls`/`net
 | SOCKS5 | Implemented | CONNECT and UDP ASSOCIATE, optional username/password auth, rules and capture integration |
 | Reverse proxy | Implemented | Path routing, Host rewrite, TLS termination, validated WS/WSS pass-through and rule reuse |
 | Rewrite operators | Implemented | 22 built-ins; custom operators are pluggable |
-| Capture / management UI | Implemented | Web console: rule editor, filtered capture table, multi-format export, pause, live SSE, system proxy and plugin panels |
+| Capture / management UI | Implemented | Web console: rule editor, filtered capture table with tabs by matched rule + imported tab, HAR / jProxy JSON import, multi-format export, pause, live SSE, system proxy and plugin panels |
 | npm module | Implemented | ESM/CJS with `.d.ts` entries |
 | VS Code extension | Implemented | Start/stop proxy, capture tree, rule editor, dashboard and configurable ports |
 | Reliability | Implemented | Connect/response timeouts, aborted-response handling, upstream-proxy Basic auth, IPv6 support |
@@ -36,6 +36,7 @@ jproxy start                  # proxy and console share one listener (default 99
 jproxy start --port 8888 --h2-port 8889 --no-mitm --daemon
 jproxy proxy 127.0.0.1:9981   # set the system proxy (0 disables it; macOS/Windows/GNOME/env)
 jproxy rule list              # list/add/enable/disable/delete/edit rules
+jproxy plugin init my-plugin  # scaffold a plugin; also list/add/remove/path/doctor/reload
 jproxy status
 jproxy stop
 jproxy captures --q api.example.com --limit 50   # list captures from the running instance
@@ -157,11 +158,36 @@ The reverse proxy also runs through the rule engine, so `resBody://`, `resHeader
 
 ## Plugins
 
-```ts
-import { registerPlugin, type JProxyPlugin } from '@fefeding/jproxy';
+CLI and VS Code automatically load plugins on startup; the console **Plugins** page shows loaded plugins, load errors, and an install/develop guide.
 
-registerPlugin({
-  name: 'my-operator',
+### Install and enable
+
+The default plugin directory is `~/.jproxy/plugins` (override with `JPROXY_PLUGINS_DIR`, `pluginsDir` in `config.json`, or switch the whole config root with `JPROXY_HOME`). Unless `plugins` is explicitly configured in `config.json`, `.cjs`/`.js`/`.mjs` files and directories with `package.json` are auto-discovered there. With `plugins: [...]`, only listed file/directory paths or npm package names (installed under `~/.jproxy/plugins/node_modules`) are loaded.
+
+```bash
+jproxy plugin path                         # print plugin directory
+jproxy plugin init my-plugin               # scaffold ~/.jproxy/plugins/my-plugin.cjs
+jproxy plugin add ./my-plugin.cjs          # register in config.json (auto-discovery works without add)
+jproxy plugin add jproxy-plugin-foo --install   # npm install into plugin dir + register
+jproxy plugin list                         # list loaded plugins and operators
+jproxy plugin doctor                       # inspect load errors
+jproxy plugin reload                       # hot-reload the running instance (or click Reload in the UI)
+jproxy plugin remove my-plugin             # remove from config.json
+```
+
+Reload (`jproxy plugin reload` or the UI button) or restart after changing a plugin. A failing plugin is reported as an error without blocking proxy startup.
+
+### Develop a plugin
+
+Export a `JProxyPlugin` object (`module.exports`, `exports.plugin`, `export default`, an array of plugins, or a `(api) => void` factory):
+
+```js
+// ~/.jproxy/plugins/my-plugin.cjs
+module.exports = {
+  name: 'my-plugin',
+  version: '1.0.0',
+  description: 'Example plugin',
+  ui: { title: 'My plugin', viewType: 'tools' },
   operators: [{
     name: 'x-trace',
     onRequest(value, api) {
@@ -171,10 +197,14 @@ registerPlugin({
   scripts: {
     myHook: (_name, ctx) => { ctx.meta.hooked = true; }
   }
-});
+};
 ```
 
-Then write `example.com  x-trace://abc` or `script://myHook` in a rule. The plugin list is exposed through `/api/plugins`.
+Use `example.com  x-trace://abc` or `script://myHook` in a rule. Operator names cannot collide with built-ins. `ui.viewType` only groups metadata cards; third-party frontend assets are not loaded (CSP).
+
+When embedding jProxy as a library, `registerPlugin()` remains available; `loadPlugins()` / `reloadPlugins()` / `getPluginDescriptors()` are also exported. Management endpoints: `/api/plugins`, `/api/plugins/status`, `/api/plugins/reload` (see `API.md`).
+
+> Security: plugins run as Node code inside the proxy process. Only load directories and packages you trust.
 
 ## VS Code extension
 

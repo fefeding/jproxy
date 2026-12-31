@@ -36,7 +36,14 @@ export class RuleEngine {
   }
 
   registerOperator(operator: Operator): void {
+    const added = !this.operators.has(operator.name);
     this.operators.set(operator.name, operator);
+    // 插件可能在 setRules 之后才注册，重新解析规则以便识别后续自定义操作符
+    if (added && this.ruleSet.raw) this.setRules(this.ruleSet.raw, this.ruleSet.values);
+  }
+
+  unregisterOperator(name: string): void {
+    this.operators.delete(name);
   }
 
   registerScript(name: string, handler: ScriptHandler): void {

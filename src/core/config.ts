@@ -24,6 +24,9 @@ export interface JProxyConfig {
   upstreamProxy?: string;
   reverse?: ReverseRoute[];
   socksPort?: number;
+  /** 插件目录；默认 ~/.jproxy/plugins */
+  pluginsDir?: string;
+  /** 显式插件列表（文件/目录路径或 npm 包名）；未设置时自动扫描 pluginsDir */
   plugins?: string[];
 }
 
@@ -43,7 +46,8 @@ export interface LegacyRulesCandidate extends RulesPaths {
 }
 
 export function configDir(): string {
-  return path.join(os.homedir(), '.jproxy');
+  // JPROXY_HOME 供多配置隔离与自动化测试使用，优先于系统用户目录
+  return process.env.JPROXY_HOME ? path.join(process.env.JPROXY_HOME, '.jproxy') : path.join(os.homedir(), '.jproxy');
 }
 
 export function configPath(): string {

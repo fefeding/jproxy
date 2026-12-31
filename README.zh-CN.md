@@ -18,7 +18,7 @@
 | SOCKS5 | 已实现 | CONNECT 与 UDP ASSOCIATE，可选用户名/密码认证，接入规则与抓包 |
 | 反向代理 | 已实现 | 路径路由、Host 改写、TLS 终结、校验过的 WS/WSS 透传、规则复用 |
 | 规则改写操作符 | 已实现 | 22 个内置操作符，可插拔注册自定义操作符 |
-| 抓包 / 管理界面 | 已实现 | Web 控制台：规则编辑、抓包多维过滤、多格式导出、暂停、SSE 实时推送、系统代理与插件面板 |
+| 抓包 / 管理界面 | 已实现 | Web 控制台：规则编辑、按命中规则分 TAB 与导入 TAB 的抓包列表、HAR / jProxy JSON 导入、抓包多维过滤、多格式导出、暂停、SSE 实时推送、系统代理与插件面板 |
 | npm 模块 | 已实现 | ESM/CJS + `.d.ts` 多入口 |
 | VS Code 插件 | 已实现 | 启停代理、抓包树、规则编辑、仪表盘、AI 分析注入与端口配置 |
 | 管理 API / AI 接入 | 已实现 | 本地管理 API、聚合分析、脱敏导出、零依赖 MCP server 与 CLI 查询命令 |
@@ -37,6 +37,7 @@ jproxy start                  # 代理与控制台共用一个监听端口（默
 jproxy start --port 8888 --h2-port 8889 --no-mitm --daemon
 jproxy proxy 127.0.0.1:9981   # 设置系统代理（0 关闭；macOS/Windows/GNOME/环境变量）
 jproxy rule list              # 另支持 add/enable/disable/delete/edit
+jproxy plugin init my-plugin  # 生成插件骨架；另支持 list/add/remove/path/doctor/reload
 jproxy status
 jproxy stop
 jproxy captures --q api.example.com --limit 50   # 查看运行中实例的抓包摘要
@@ -158,24 +159,56 @@ WebSocket 升级后的帧会记录在 `ctx.meta.wsFrames`（`{ direction, opcode
 
 ## 插件
 
-```ts
-import { registerPlugin, type JProxyPlugin } from '@fefeding/jproxy';
+CLI 与 VS Code 扩展启动时会加载插件，控制台「插件」页展示已加载插件、加载错误与安装/开发指引。
 
-registerPlugin({
-  name: 'my-operator',
+### 安装与启用
+
+默认插件目录为 `~/.jproxy/plugins`（可用环境变量 `JPROXY_PLUGINS_DIR`、`config.json` 的 `pluginsDir`，或用 `JPROXY_HOME` 整体切换配置目录）。未显式配置 `plugins` 时自动扫描该目录下的 `.cjs` / `.js` / `.mjs` 文件与含 `package.json` 的插件目录；配置 `plugins: ["..."]` 后只加载列出的条目（文件/目录路径，或装在 `~/.jproxy/plugins/node_modules` 的 npm 包名）。
+
+```bash
+jproxy plugin path                         # 查看插件目录
+jproxy plugin init my-plugin               # 生成 ~/.jproxy/plugins/my-plugin.cjs 骨架
+jproxy plugin add ./my-plugin.cjs          # 显式登记到 config.json（不 add 也会被自动发现）
+jproxy plugin add jproxy-plugin-foo --install   # 在插件目录执行 npm install 并登记
+jproxy plugin list                         # 查看已加载插件与操作符
+jproxy plugin doctor                       # 诊断加载错误
+jproxy plugin reload                       # 热重载运行中的实例（也可在插件页点「重载插件」）
+jproxy plugin remove my-plugin             # 从 config.json 移除
+```
+
+修改插件文件后执行 `jproxy plugin reload` 或重启即可生效。加载失败只记录错误、不影响代理启动。
+
+### 开发插件
+
+插件模块导出 `JProxyPlugin` 对象（也支持 `export default`、`exports.plugin`、导出数组，或导出 `(api) => void` 工厂函数）：
+
+```js
+// ~/.jproxy/plugins/my-plugin.cjs
+module.exports = {
+  name: 'my-plugin',
+  version: '1.0.0',
+  description: '示例插件',
+  ui: { title: 'My plugin', viewType: 'tools' },
   operators: [{
     name: 'x-trace',
     onRequest(value, api) {
       api.ctx.reqHeaders['x-trace'] = api.resolve(value);
+    },
+    onResponse(value, api) {
+      api.ctx.resHeaders['x-trace'] = api.resolve(value);
     }
   }],
   scripts: {
     myHook: (_name, ctx) => { ctx.meta.hooked = true; }
   }
-});
+};
 ```
 
-规则里即可写 `example.com  x-trace://abc` 或 `script://myHook`。插件列表通过管理接口的 `/api/plugins` 暴露。
+规则里即可写 `example.com  x-trace://abc` 或 `script://myHook`。`.mjs` 插件可用 `export default { ... }`。操作符不能与内置操作符重名；`ui.viewType` 仅用于界面分组，不加载第三方前端资源（CSP 限制）。
+
+作为 npm 模块嵌入宿主代码时，仍可直接调用 `registerPlugin()`；`loadPlugins()` / `reloadPlugins()` / `getPluginDescriptors()` 同样从 `@fefeding/jproxy` 导出。管理接口见 `API.md`（`/api/plugins`、`/api/plugins/status`、`/api/plugins/reload`）。
+
+> 安全提示：插件是在代理进程内执行的 Node 代码，只加载自己信任的目录与包。
 
 ## VS Code 插件
 

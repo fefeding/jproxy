@@ -51,8 +51,16 @@ export {
 export type { InstanceInfo, InstanceOwner, InstanceResolution, InstancePortResolution, PortStatus, StopControl } from './core/instance';
 export { CaptureStore, captureToJson, captureToSummary, isManagementCapture } from './core/capture-store';
 export { decodeCaptureBody, decodeCaptureBodyAsync } from './core/capture-body';
-export type { CaptureJson, CaptureSummary } from './core/capture-store';
+export type { CaptureFacets, CaptureJson, CaptureRuleFacet, CaptureSummary } from './core/capture-store';
 export { toHar, toHarEntry, toHarAsync } from './core/har';
+export {
+  detectCaptureImportFormat,
+  normalizeImportHeaders,
+  parseCaptureImport,
+  parseHar,
+  parseJproxyJson
+} from './core/capture-import';
+export type { CaptureImportFormat, CaptureImportOptions, CaptureImportResult } from './core/capture-import';
 
 export {
   RuleEngine,
@@ -75,7 +83,31 @@ export {
 } from './rules';
 export type { RuleEngineOptions, RuleIssue, RuleValidation, OperatorReference } from './rules';
 
-export { registerPlugin, unregisterPlugin, getPlugins, getPlugin, applyPlugins } from './plugin';
+export {
+  registerPlugin,
+  unregisterPlugin,
+  getPlugins,
+  getPlugin,
+  getPluginSource,
+  getPluginDescriptors,
+  unregisterLoadedPlugins,
+  applyPlugins
+} from './plugin';
+export type { PluginDescriptor } from './plugin';
+export {
+  defaultPluginsDir,
+  resolvePluginsDir,
+  discoverPluginEntries,
+  resolveEntryFile,
+  getPluginReport,
+  loadPlugins,
+  reloadPlugins,
+  addPluginEntry,
+  removePluginEntry,
+  scaffoldPlugin,
+  pluginTemplate
+} from './plugin/loader';
+export type { PluginLoadError, PluginLoadReport, LoadPluginsOptions } from './plugin/loader';
 
 export { CertificateManager, ensureCA, defaultCADir, caInstallCommand, installCaCert, isCaTrusted } from './cert/ca';
 export type { CAPaths, LeafMaterial, CaInstallResult } from './cert/ca';

@@ -25,7 +25,8 @@ src/
 │   ├── validate.ts          编辑器实时校验（语法/引用/值块）
 │   └── index.ts             规则子系统 barrel
 │
-├── plugin/index.ts          插件全局注册表，批量注入 RuleEngine
+├── plugin/index.ts          插件全局注册表、元数据与批量注入 RuleEngine
+├── plugin/loader.ts         文件/npm 插件发现、加载、错误隔离、脚手架与热重载
 │
 ├── cert/ca.ts               node-forge 生成根 CA、按域名签发叶子证书并缓存 SecureContext
 │
@@ -99,5 +100,5 @@ HTTPS MITM：`CONNECT` 后回复 `200 Connection Established`，把客户端 soc
 - 非 MITM 的 TCP CONNECT 仍仅做隧道，不执行规则改写（whistle 同样需要 MITM 才能改 HTTPS）；SOCKS5 UDP 帧可走规则与抓包。
 - WS 文本帧可通过 `ctx.meta.wsRewrite` 改写，二进制/控制帧原样透传；抓包在隧道关闭时上报。
 - Weinre / Console / Composer 等内置工具未移植，可用 `script://` 插件钩子扩展。
-- 插件面板按 `ui.viewType` 展示元数据，尚未加载第三方脚本资产（webview CSP 限制）。
+- 插件面板按 `ui.viewType` 展示元数据与加载/安装指引，尚未加载第三方脚本资产（webview CSP 限制）。
 - JSON/CSV/cURL 导出基于控制台当前已加载的抓包，HAR 由服务端导出。

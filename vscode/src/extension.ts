@@ -19,8 +19,12 @@ import {
   captureToSummary,
   decodeCaptureBodyAsync,
   parseRules,
+  parseCaptureImport,
   getOperatorReference,
-  getPlugins,
+  getPluginDescriptors,
+  getPluginReport,
+  loadPlugins,
+  reloadPlugins,
   toHarAsync,
   validateRules,
   testPattern,
@@ -49,7 +53,7 @@ import {
   isLoopbackAddress,
   isManageRequest
 } from '@jproxy/core';
-import type { CaptureSummary, InstanceInfo, PortStatus, RuleValidation, RulesPaths } from '@jproxy/core';
+import type { CaptureSummary, InstanceInfo, PortStatus, RequestContext, RuleValidation, RulesPaths } from '@jproxy/core';
 import type { RuleOption } from '@jproxy/core/ui/console-app';
 import { getLocale, setLocale, t } from '@jproxy/core/ui/i18n';
 import { themeBootstrapScript } from '@jproxy/core/ui/theme';
@@ -60,6 +64,7 @@ import { sendToAiChat } from './chat-bridge';
 
 const VIEW_TYPE = 'jproxy.dashboard';
 const captures = new CaptureStore();
+const importedCaptures = new CaptureStore(1000);
 
 let proxy: ForwardProxy | undefined;
 let sharedClient: LocalClient | undefined;
@@ -221,12 +226,54 @@ function ownerLabel(): 'cli' | 'vscode' | 'unknown' {
   return 'unknown';
 }
 
-async function captureList(limit: number, rule?: string): Promise<{ total: number; items: CaptureSummary[] }> {
+async function captureList(
+  limit: number,
+  rule?: string,
+  source: 'live' | 'imported' = 'live',
+  unmatched = false
+): Promise<{
+  total: number;
+  items: CaptureSummary[];
+  ruleFacets?: Array<{ rule: string; count: number }>;
+  unmatched?: number;
+  liveMatching?: number;
+  importedTotal?: number;
+  importedMatching?: number;
+  source?: 'live' | 'imported';
+}> {
   if (sharedClient) {
-    const data = await sharedClient.getCaptures('', limit, rule);
-    return { total: data.total, items: data.items as CaptureSummary[] };
+    const data = await sharedClient.getCaptures('', limit, rule, { source, unmatched });
+    return {
+      total: data.total,
+      items: data.items as CaptureSummary[],
+      ...(Array.isArray(data.ruleFacets) ? { ruleFacets: data.ruleFacets } : {}),
+      ...(typeof data.unmatched === 'number' ? { unmatched: data.unmatched } : {}),
+      ...(typeof data.liveMatching === 'number' ? { liveMatching: data.liveMatching } : {}),
+      ...(typeof data.importedTotal === 'number' ? { importedTotal: data.importedTotal } : {}),
+      ...(typeof data.importedMatching === 'number' ? { importedMatching: data.importedMatching } : {}),
+      source
+    };
   }
-  return { total: captures.size, items: captures.filter('', limit, rule).map(captureToSummary) };
+  const store = source === 'imported' ? importedCaptures : captures;
+  const liveFacets = captures.facets('');
+  const importFacets = importedCaptures.facets('');
+  return {
+    total: store.size,
+    items: store.filter('', limit, rule, unmatched).map(captureToSummary),
+    ruleFacets: liveFacets.rules,
+    unmatched: liveFacets.unmatched,
+    liveMatching: liveFacets.total,
+    importedTotal: importedCaptures.size,
+    importedMatching: importFacets.total,
+    source
+  };
+}
+
+function findLocalCapture(id: string): { ctx: RequestContext; store: CaptureStore } | undefined {
+  const live = captures.get(id);
+  if (live) return { ctx: live, store: captures };
+  const imported = importedCaptures.get(id);
+  return imported ? { ctx: imported, store: importedCaptures } : undefined;
 }
 
 /** 本地实例未加载时也从已保存规则生成下拉框数据 */
@@ -481,6 +528,7 @@ async function closeLocalProxy(): Promise<void> {
 
 async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
   if (isRunning()) return;
+  await loadPlugins();
   stateGeneration += 1; // 使启动前进行中的实例探测结果作废
   // 用户可能在 activate 的路径初始化完成前就点击启动，这里再确保一次。
   if (!localRulePaths) await initializeRulePaths();
@@ -544,6 +592,7 @@ async function startProxy(bar?: vscode.StatusBarItem): Promise<void> {
         manageToken,
         engine: created.engine,
         captures,
+        importedCaptures,
         onRulesChanged: (raw, values) => saveRulesFile(raw, values, { rulesFile: rulesFile(), valuesFile: valuesFile() }),
         actions: {
           setMitm: async (enabled) => {
@@ -792,13 +841,7 @@ function stopInstanceDetection(): void {
 }
 
 function pluginPayload() {
-  return getPlugins().map((plugin) => ({
-    name: plugin.name,
-    version: plugin.version,
-    ui: plugin.ui,
-    operators: (plugin.operators || []).map((operator) => operator.name),
-    scripts: Object.keys(plugin.scripts || {})
-  }));
+  return getPluginDescriptors();
 }
 
 async function showInstallCaHint(): Promise<unknown> {
@@ -928,8 +971,20 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
       return client.getOperators();
     case 'getPlugins':
       return client.getPlugins();
+    case 'getPluginStatus':
+      return client.getPluginStatus();
+    case 'reloadPlugins':
+      return client.reloadPlugins();
     case 'getCaptures':
-      return client.getCaptures(request.query, 200, request.rule);
+      return client.getCaptures(request.query, 200, request.rule, {
+        source: request.source,
+        unmatched: request.unmatched
+      });
+    case 'importCaptures': {
+      const result = await client.importCaptures(request.content, request.filename);
+      postCaptures();
+      return result;
+    }
     case 'getCapture':
       return client.getCapture(request.id2);
     case 'deleteCapture': {
@@ -938,12 +993,15 @@ async function handleRemoteRequest(request: HostRequest): Promise<unknown> {
       return result ?? { ok: true };
     }
     case 'clearCaptures': {
-      const result = await client.clearCaptures();
+      const result = await client.clearCaptures(request.source);
       postCaptures();
       return result ?? { ok: true };
     }
     case 'exportHar':
-      return client.exportHar(request.query, request.rule, request.ids);
+      return client.exportHar(request.query, request.rule, request.ids, {
+        source: request.source,
+        unmatched: request.unmatched
+      });
     case 'startProxy':
       return statusPayload();
     case 'stopProxy':
@@ -1013,11 +1071,33 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
       return { builtin: getOperatorReference(), custom: extraOperators() };
     case 'getPlugins':
       return pluginPayload();
+    case 'getPluginStatus':
+      return getPluginReport();
+    case 'reloadPlugins': {
+      const result = await reloadPlugins({ engine: proxy?.engine });
+      postRules();
+      return { ...result.report, plugins: result.plugins };
+    }
     case 'getCaptures':
-      return captureList(200, request.rule);
+      return captureList(200, request.rule, request.source, request.unmatched);
+    case 'importCaptures': {
+      const result = parseCaptureImport(request.content, { source: request.filename || 'imported' });
+      for (const ctx of result.captures) importedCaptures.push(ctx);
+      postCaptures();
+      return {
+        ok: true,
+        format: result.format,
+        imported: result.captures.length,
+        total: result.total,
+        skipped: result.skipped,
+        source: request.filename || 'imported',
+        stored: importedCaptures.size
+      };
+    }
     case 'getCapture': {
-      const ctx = captures.get(request.id2);
-      if (!ctx) throw new Error('capture not found');
+      const found = findLocalCapture(request.id2);
+      if (!found) throw new Error('capture not found');
+      const ctx = found.ctx;
       const { values } = await currentRules();
       const [reqDecoded, resDecoded] = await Promise.all([
         decodeCaptureBodyAsync(ctx.reqBody, ctx.reqHeaders),
@@ -1039,6 +1119,12 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
         upstreamProxy: ctx.upstreamProxy,
         timing: ctx.timing,
         error: ctx.error,
+        imported: !!ctx.imported,
+        ...(ctx.imported ? {
+          importSource: ctx.importSource,
+          importFormat: ctx.importFormat,
+          importedAt: ctx.importedAt
+        } : {}),
         reqHeaders: reqDecoded.headers,
         resHeaders: resDecoded.headers,
         reqBody: reqDecoded.text,
@@ -1063,20 +1149,28 @@ async function handleRequest(request: HostRequest): Promise<unknown> {
         }))
       };
     }
-    case 'deleteCapture':
-      captures.remove(request.id2);
+    case 'deleteCapture': {
+      const found = findLocalCapture(request.id2);
+      found?.store.remove(request.id2);
       postCaptures();
       return { ok: true };
-    case 'clearCaptures':
-      captures.clear();
+    }
+    case 'clearCaptures': {
+      if (request.source === 'imported') importedCaptures.clear();
+      else captures.clear();
       postCaptures();
       return { ok: true };
-    case 'exportHar':
+    }
+    case 'exportHar': {
+      const store = request.source === 'imported' ? importedCaptures : captures;
       return toHarAsync(
-        request.ids?.length ? captures.pick(request.ids) : captures.filter(request.query, 500, request.rule),
+        request.ids?.length
+          ? store.pick(request.ids)
+          : store.filter(request.query, 500, request.rule, !!request.unmatched),
         undefined,
         !!request.ids?.length
       );
+    }
     case 'startProxy':
       await startProxy(statusBar);
       return statusPayload();
@@ -1204,6 +1298,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // 路径必须先于 watcher / 面板 / 实例探测初始化，否则会短暂监听旧的工作区默认路径。
   void (async () => {
     await initializeRulePaths();
+    await loadPlugins();
     await migrateLegacyWorkspaceRules();
     setupRulesWatcher();
     void detectExistingInstance();

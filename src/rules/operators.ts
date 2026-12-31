@@ -18,6 +18,10 @@ export function registerScriptHandler(name: string, handler: ScriptHandler): voi
   scriptHandlers.set(name, handler);
 }
 
+export function unregisterScriptHandler(name: string): void {
+  scriptHandlers.delete(name);
+}
+
 export function getScriptHandler(name: string): ScriptHandler | undefined {
   return scriptHandlers.get(name);
 }

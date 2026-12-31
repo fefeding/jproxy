@@ -2,6 +2,8 @@ import http from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CaptureStore, ForwardProxy, ManageServer, RuleEngine, toHar, validateRules, testPattern, extractValueRefs, isManagementCapture } from '../src/index';
 import { isLoopbackAddress, isManageRequest } from '../src/cli';
@@ -237,11 +239,35 @@ describe('ManageServer', () => {
     expect(hit.matched).toBe(true);
   });
 
-  it('GET /api/operators 与 /api/plugins', async () => {
+  it('GET /api/operators、/api/plugins 与 /api/plugins/status', async () => {
     const ops = await json('/api/operators');
     expect(ops.builtin.length).toBeGreaterThanOrEqual(19);
     expect(Array.isArray(ops.custom)).toBe(true);
     expect(Array.isArray(await json('/api/plugins'))).toBe(true);
+    const status = await json('/api/plugins/status');
+    expect(typeof status.dir).toBe('string');
+    expect(Array.isArray(status.errors)).toBe(true);
+    expect(typeof status.auto).toBe('boolean');
+  });
+
+  it('POST /api/plugins/reload 在隔离环境下重新加载插件', async () => {
+    const savedHome = process.env.JPROXY_HOME;
+    const savedPluginsEnv = process.env.JPROXY_PLUGINS_DIR;
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'jproxy-manage-plugin-'));
+    process.env.JPROXY_HOME = dir;
+    delete process.env.JPROXY_PLUGINS_DIR;
+    try {
+      const result = await json('/api/plugins/reload', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      expect(Array.isArray(result.plugins)).toBe(true);
+      expect(result.dir).toContain('plugins');
+      expect(Array.isArray(result.errors)).toBe(true);
+    } finally {
+      if (savedHome === undefined) delete process.env.JPROXY_HOME;
+      else process.env.JPROXY_HOME = savedHome;
+      if (savedPluginsEnv === undefined) delete process.env.JPROXY_PLUGINS_DIR;
+      else process.env.JPROXY_PLUGINS_DIR = savedPluginsEnv;
+      await fsp.rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('GET /api/captures 返回轻量摘要并支持过滤', async () => {

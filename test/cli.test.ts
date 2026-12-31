@@ -96,6 +96,7 @@ const coreInstance = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/core/config', () => ({
+  configDir: () => path.join(tmpdir(), '.jproxy'),
   isProcessAlive: coreConfig.isProcessAlive,
   loadConfig: coreConfig.loadConfig,
   loadRules: coreConfig.loadRules,

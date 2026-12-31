@@ -100,10 +100,34 @@ export class LocalClient {
     return this.call('GET', '/api/plugins');
   }
 
-  getCaptures(query = '', limit = 200, rule?: string): Promise<{ total: number; items: unknown[] }> {
+  getPluginStatus(): Promise<Record<string, unknown>> {
+    return this.call('GET', '/api/plugins/status');
+  }
+
+  reloadPlugins(): Promise<Record<string, unknown>> {
+    return this.call('POST', '/api/plugins/reload', {});
+  }
+
+  getCaptures(
+    query = '',
+    limit = 200,
+    rule?: string,
+    options?: { source?: 'live' | 'imported'; unmatched?: boolean }
+  ): Promise<{
+    total: number;
+    items: unknown[];
+    ruleFacets?: Array<{ rule: string; count: number }>;
+    unmatched?: number;
+    liveMatching?: number;
+    importedTotal?: number;
+    importedMatching?: number;
+    source?: 'live' | 'imported';
+  }> {
     const search = new URLSearchParams();
     if (query) search.set('q', query);
     if (rule) search.set('rule', rule);
+    if (options?.source === 'imported') search.set('source', 'imported');
+    if (options?.unmatched) search.set('unmatched', '1');
     search.set('limit', String(limit));
     return this.call('GET', `/api/captures?${search.toString()}`);
   }
@@ -116,15 +140,26 @@ export class LocalClient {
     await this.call('DELETE', `/api/captures/${encodeURIComponent(id)}`);
   }
 
-  async clearCaptures(): Promise<void> {
-    await this.call('DELETE', '/api/captures');
+  async clearCaptures(source?: 'live' | 'imported'): Promise<void> {
+    await this.call('DELETE', `/api/captures${source === 'imported' ? '?source=imported' : ''}`);
   }
 
-  async exportHar(query = '', rule?: string, ids?: string[]): Promise<string> {
+  importCaptures(content: string, filename?: string): Promise<{ imported: number; skipped?: number; format?: string; total?: number; stored?: number }> {
+    return this.call('POST', '/api/captures/import', { content, ...(filename ? { filename } : {}) });
+  }
+
+  async exportHar(
+    query = '',
+    rule?: string,
+    ids?: string[],
+    options?: { source?: 'live' | 'imported'; unmatched?: boolean }
+  ): Promise<string> {
     const search = new URLSearchParams();
     if (query) search.set('q', query);
     if (rule) search.set('rule', rule);
     if (ids?.length) search.set('ids', ids.join(','));
+    if (options?.source === 'imported') search.set('source', 'imported');
+    if (options?.unmatched) search.set('unmatched', '1');
     const suffix = search.toString();
     const response = await this.request('GET', `/api/export${suffix ? `?${suffix}` : ''}`);
     if (response.status < 200 || response.status >= 300) throw new Error(response.text.slice(0, 200));

@@ -12,10 +12,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { caInstallCommand, defaultCADir, ensureCA, installCaCert, isCaTrusted } from '../cert/ca';
 import type { ProxyHandle, ProxyRule } from '../types';
 import type { RuleEngine } from '../rules/engine';
-import type { CaptureStore } from '../core/capture-store';
-import { captureToSummary } from '../core/capture-store';
+import { CaptureStore, captureToSummary } from '../core/capture-store';
 import { decodeCaptureBodyAsync } from '../core/capture-body';
-import { getPlugins } from '../plugin/index';
+import { parseCaptureImport } from '../core/capture-import';
+import { getPluginDescriptors } from '../plugin/index';
+import { getPluginReport, reloadPlugins } from '../plugin/loader';
 import { PRODUCT_NAME } from '../core/constants';
 import { getOperatorReference, testPattern, validateRules } from '../rules';
 import { toHarAsync, getVersion } from '../core/har';
@@ -27,6 +28,8 @@ export interface ManageServerOptions {
   caDir?: string;
   engine: RuleEngine;
   captures: CaptureStore;
+  /** 外部导入抓包（HAR / JSON）的独立存储，与实时抓包互不影响 */
+  importedCaptures?: CaptureStore;
   onRulesChanged?: (raw: string, values: Record<string, string>) => void | Promise<void>;
   getStatus?: () => Record<string, unknown>;
   /** 要求管理 API 携带本地令牌与 loopback Host（CLI / VS Code 入口启用，库调用默认兼容） */
@@ -130,16 +133,35 @@ export class ManageServer implements ProxyHandle {
   private readonly eventClients = new Set<ServerResponse>();
   private readonly eventTimers = new Map<ServerResponse, ReturnType<typeof setInterval>>();
   private unsubscribeCaptures?: () => void;
+  private unsubscribeImports?: () => void;
+  /** 外部导入抓包存储（独立 TAB 展示） */
+  readonly importedCaptures: CaptureStore;
   private port = 0;
   private readonly manageToken: string;
 
   constructor(options: ManageServerOptions) {
     this.options = options;
+    this.importedCaptures = options.importedCaptures ?? new CaptureStore(1000);
     this.manageToken = options.manageToken || crypto.randomBytes(16).toString('hex');
     this.server = http.createServer((req, res) => void this.handle(req, res));
     // SSE 只复用管理服务器的现有 listener（共享端口时由代理侧做 loopback 限制），不另开监听端口。
     this.unsubscribeCaptures = options.captures.subscribe((event) => {
-      this.broadcast('captures', { type: 'captures', total: event.total, paused: event.paused, change: event.type });
+      this.broadcast('captures', {
+        type: 'captures',
+        total: event.total,
+        importedTotal: this.importedCaptures.size,
+        paused: event.paused,
+        change: event.type
+      });
+    });
+    this.unsubscribeImports = this.importedCaptures.subscribe((event) => {
+      this.broadcast('captures', {
+        type: 'captures',
+        total: options.captures.size,
+        importedTotal: event.total,
+        paused: options.captures.isPaused,
+        change: `import-${event.type}`
+      });
     });
   }
 
@@ -172,6 +194,7 @@ export class ManageServer implements ProxyHandle {
     res.write(`retry: 2000\nevent: status\ndata: ${JSON.stringify({
       type: 'status',
       captures: this.options.captures.size,
+      importedCaptures: this.importedCaptures.size,
       paused: this.options.captures.isPaused
     })}\n\n`);
     this.eventClients.add(res);
@@ -277,6 +300,7 @@ export class ManageServer implements ProxyHandle {
           product: PRODUCT_NAME,
           version: getVersion(),
           captures: this.options.captures.size,
+          importedCaptures: this.importedCaptures.size,
           capturesPaused: this.options.captures.isPaused,
           rules: this.options.engine.getRuleSet().rules.length,
           operators: this.extraOperators(),
@@ -353,31 +377,82 @@ export class ManageServer implements ProxyHandle {
       }
 
       if (pathname === '/api/plugins' && req.method === 'GET') {
-        return sendJson(
-          res,
-          200,
-          getPlugins().map((plugin) => ({
-            name: plugin.name,
-            version: plugin.version,
-            ui: plugin.ui,
-            operators: (plugin.operators || []).map((operator) => operator.name),
-            scripts: Object.keys(plugin.scripts || {})
-          }))
-        );
+        return sendJson(res, 200, getPluginDescriptors());
+      }
+
+      if (pathname === '/api/plugins/status' && req.method === 'GET') {
+        return sendJson(res, 200, getPluginReport());
+      }
+
+      if (pathname === '/api/plugins/reload' && req.method === 'POST') {
+        const result = await reloadPlugins({ engine: this.options.engine });
+        return sendJson(res, 200, { ...result.report, plugins: result.plugins });
       }
 
       if (pathname === '/api/captures') {
         if (req.method === 'DELETE') {
-          this.options.captures.clear();
-          return sendJson(res, 200, { ok: true });
+          const imported = searchParams.get('source') === 'imported';
+          if (imported) this.importedCaptures.clear();
+          else this.options.captures.clear();
+          return sendJson(res, 200, { ok: true, source: imported ? 'imported' : 'live' });
         }
         if (req.method === 'GET') {
           const query = searchParams.get('q') || '';
           const rule = searchParams.get('rule') || undefined;
+          const unmatched = searchParams.get('unmatched') === '1';
+          const imported = searchParams.get('source') === 'imported';
           const limit = clampLimit(searchParams.get('limit'), 200, 500);
-          const list = this.options.captures.filter(query, limit, rule).map(captureToSummary);
-          return sendJson(res, 200, { total: this.options.captures.size, items: list });
+          const store = imported ? this.importedCaptures : this.options.captures;
+          const list = store.filter(query, limit, rule, unmatched).map(captureToSummary);
+          const liveFacets = this.options.captures.facets(query);
+          const importFacets = this.importedCaptures.facets(query);
+          return sendJson(res, 200, {
+            total: store.size,
+            items: list,
+            source: imported ? 'imported' : 'live',
+            ruleFacets: liveFacets.rules,
+            unmatched: liveFacets.unmatched,
+            liveMatching: liveFacets.total,
+            importedTotal: this.importedCaptures.size,
+            importedMatching: importFacets.total
+          });
         }
+      }
+
+      if (pathname === '/api/captures/import' && req.method === 'POST') {
+        const raw = await readBody(req);
+        if (!raw.trim()) return sendJson(res, 400, { message: '导入内容为空' });
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return sendJson(res, 400, { message: '请求体不是合法 JSON' });
+        }
+        // 支持两种请求体：{ content, filename } 包装，或直接提交 HAR / JSON 抓包内容
+        const isObject = !!parsed && typeof parsed === 'object' && !Array.isArray(parsed);
+        const record = (parsed || {}) as Record<string, unknown>;
+        const wrapper = isObject && typeof record.content === 'string' &&
+          !('log' in record) && !('entries' in record) && !('url' in record) && !('method' in record);
+        const content = wrapper ? String(record.content) : raw;
+        const filename = wrapper && typeof record.filename === 'string'
+          ? record.filename
+          : searchParams.get('filename') || '';
+        let result;
+        try {
+          result = parseCaptureImport(content, { source: filename || 'imported' });
+        } catch (err) {
+          return sendJson(res, 400, { message: (err as Error).message });
+        }
+        for (const ctx of result.captures) this.importedCaptures.push(ctx);
+        return sendJson(res, 200, {
+          ok: true,
+          format: result.format,
+          imported: result.captures.length,
+          total: result.total,
+          skipped: result.skipped,
+          source: filename || 'imported',
+          stored: this.importedCaptures.size
+        });
       }
 
       // 注意：必须先于 /api/captures/:id 匹配，否则 pause 会被当成抓包 id。
@@ -399,10 +474,15 @@ export class ManageServer implements ProxyHandle {
 
       const captureMatch = /^\/api\/captures\/([A-Za-z0-9-]+)(?:\/(har))?$/.exec(pathname);
       if (captureMatch) {
-        const ctx = this.options.captures.get(captureMatch[1]);
+        let store: CaptureStore = this.options.captures;
+        let ctx = store.get(captureMatch[1]);
+        if (!ctx) {
+          store = this.importedCaptures;
+          ctx = store.get(captureMatch[1]);
+        }
         if (!ctx) return sendJson(res, 404, { message: 'capture not found' });
         if (req.method === 'DELETE') {
-          this.options.captures.remove(ctx.id);
+          store.remove(ctx.id);
           return sendJson(res, 200, { ok: true });
         }
         if (req.method === 'GET') {
@@ -431,6 +511,12 @@ export class ManageServer implements ProxyHandle {
             upstreamProxy: ctx.upstreamProxy,
             timing: ctx.timing,
             error: ctx.error,
+            imported: !!ctx.imported,
+            ...(ctx.imported ? {
+              importSource: ctx.importSource,
+              importFormat: ctx.importFormat,
+              importedAt: ctx.importedAt
+            } : {}),
             reqHeaders: request.headers,
             resHeaders: response.headers,
             reqBody: request.text,
@@ -503,8 +589,11 @@ export class ManageServer implements ProxyHandle {
       if (pathname === '/api/export' && req.method === 'GET') {
         const query = searchParams.get('q') || '';
         const rule = searchParams.get('rule') || undefined;
+        const unmatched = searchParams.get('unmatched') === '1';
+        const imported = searchParams.get('source') === 'imported';
+        const store = imported ? this.importedCaptures : this.options.captures;
         const ids = (searchParams.get('ids') || '').split(',').filter(Boolean);
-        const list = ids.length ? this.options.captures.pick(ids) : this.options.captures.filter(query, 500, rule);
+        const list = ids.length ? store.pick(ids) : store.filter(query, 500, rule, unmatched);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         return sendDownload(res, `jproxy-${stamp}.har`, await toHarAsync(list, undefined, ids.length > 0));
       }
@@ -535,6 +624,8 @@ export class ManageServer implements ProxyHandle {
     this.closeEventStreams();
     this.unsubscribeCaptures?.();
     this.unsubscribeCaptures = undefined;
+    this.unsubscribeImports?.();
+    this.unsubscribeImports = undefined;
     if (!this.server.listening) return;
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }

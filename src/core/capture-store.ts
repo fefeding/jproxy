@@ -63,6 +63,10 @@ export type CaptureSummary = Pick<
   reqBodySize: number;
   resBodySize: number;
   mimeType: string;
+  imported?: boolean;
+  importSource?: string;
+  importFormat?: 'har' | 'json';
+  importedAt?: number;
 };
 
 /** 把 Context 转成可 JSON 化的数据（自动解压并按 charset 解码，body 截到 256KB） */
@@ -111,8 +115,27 @@ export function captureToSummary(ctx: RequestContext): CaptureSummary {
     matchedRules: ctx.matchedRules.map((rule) => rule.raw),
     reqBodySize: ctx.reqBody?.length ?? 0,
     resBodySize: ctx.resBody?.length ?? 0,
-    mimeType: ctx.resHeaders['content-type'] || ctx.reqHeaders['content-type'] || ''
+    mimeType: ctx.resHeaders['content-type'] || ctx.reqHeaders['content-type'] || '',
+    ...(ctx.imported ? {
+      imported: true,
+      importSource: ctx.importSource,
+      importFormat: ctx.importFormat,
+      importedAt: ctx.importedAt
+    } : {})
   };
+}
+
+export interface CaptureRuleFacet {
+  rule: string;
+  count: number;
+}
+
+export interface CaptureFacets {
+  /** 当前查询条件下的记录总数（不含 rule 过滤） */
+  total: number;
+  /** 未命中任何规则的记录数 */
+  unmatched: number;
+  rules: CaptureRuleFacet[];
 }
 
 export type CaptureStoreEventType = 'push' | 'remove' | 'clear' | 'pause';
@@ -172,13 +195,40 @@ export class CaptureStore {
    * 按关键字与结构化字段过滤（见 parseCaptureFilter）；原有纯关键字行为保持不变。
    * rule 为规则原文时只保留命中该规则的记录（按 raw 精确匹配，避免同名子串误伤）。
    */
-  filter(query: string, limit = 200, rule?: string): RequestContext[] {
+  filter(query: string, limit = 200, rule?: string, unmatched = false): RequestContext[] {
     const targetRule = rule?.trim();
     return filterCaptureItems(
-      this.items.filter((ctx) => !targetRule || ctx.matchedRules.some((matched) => matched.raw === targetRule)),
+      this.items.filter((ctx) => {
+        if (targetRule) return ctx.matchedRules.some((matched) => matched.raw === targetRule);
+        if (unmatched) return ctx.matchedRules.length === 0;
+        return true;
+      }),
       query,
       limit
     );
+  }
+
+  /** 按当前查询统计命中规则分布，供抓包页规则 TAB 使用（不受 rule 过滤影响）。 */
+  facets(query = ''): CaptureFacets {
+    const matching = filterCaptureItems(this.items, query, Number.MAX_SAFE_INTEGER);
+    const counts = new Map<string, number>();
+    let unmatched = 0;
+    for (const ctx of matching) {
+      if (!ctx.matchedRules.length) {
+        unmatched += 1;
+        continue;
+      }
+      const seen = new Set<string>();
+      for (const rule of ctx.matchedRules) {
+        if (seen.has(rule.raw)) continue;
+        seen.add(rule.raw);
+        counts.set(rule.raw, (counts.get(rule.raw) || 0) + 1);
+      }
+    }
+    const rules = Array.from(counts.entries())
+      .map(([rule, count]) => ({ rule, count }))
+      .sort((a, b) => b.count - a.count || a.rule.localeCompare(b.rule));
+    return { total: matching.length, unmatched, rules };
   }
 
   get(id: string): RequestContext | undefined {

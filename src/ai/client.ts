@@ -21,6 +21,10 @@ export interface CapturesQuery {
   q?: string;
   rule?: string;
   limit?: number;
+  /** 数据范围：live（默认实时抓包）或 imported（外部导入） */
+  source?: 'live' | 'imported';
+  /** 只看未命中任何规则的记录 */
+  unmatched?: boolean;
 }
 
 export interface ExportHarQuery {
@@ -28,6 +32,8 @@ export interface ExportHarQuery {
   rule?: string;
   ids?: string[];
   redact?: boolean;
+  source?: 'live' | 'imported';
+  unmatched?: boolean;
 }
 
 export class JProxyApiError extends Error {
@@ -148,8 +154,18 @@ export class JProxyApiClient {
     const search = new URLSearchParams();
     if (query.q) search.set('q', query.q);
     if (query.rule) search.set('rule', query.rule);
+    if (query.source === 'imported') search.set('source', 'imported');
+    if (query.unmatched) search.set('unmatched', '1');
     search.set('limit', String(Math.min(500, Math.max(1, query.limit || 500))));
     return this.call('GET', `/api/captures?${search.toString()}`);
+  }
+
+  /** 导入外部抓包（HAR 1.2 或 jProxy JSON 导出文本）。 */
+  importCaptures(
+    content: string,
+    filename?: string
+  ): Promise<{ ok?: boolean; imported: number; skipped?: number; format?: string; total?: number; stored?: number }> {
+    return this.call('POST', '/api/captures/import', { content, ...(filename ? { filename } : {}) });
   }
 
   async getCapture(id: string, options: { redact?: boolean } = {}): Promise<Record<string, unknown>> {
@@ -182,6 +198,14 @@ export class JProxyApiClient {
     return this.call('GET', '/api/plugins');
   }
 
+  getPluginStatus(): Promise<Record<string, unknown>> {
+    return this.call('GET', '/api/plugins/status');
+  }
+
+  reloadPlugins(): Promise<Record<string, unknown>> {
+    return this.call('POST', '/api/plugins/reload', {});
+  }
+
   getPaused(): Promise<{ paused: boolean }> {
     return this.call('GET', '/api/captures/pause');
   }
@@ -190,8 +214,8 @@ export class JProxyApiClient {
     return this.call('POST', '/api/captures/pause', { paused });
   }
 
-  async clearCaptures(): Promise<{ ok: boolean }> {
-    return this.call('DELETE', '/api/captures');
+  async clearCaptures(source?: 'live' | 'imported'): Promise<{ ok: boolean }> {
+    return this.call('DELETE', `/api/captures${source === 'imported' ? '?source=imported' : ''}`);
   }
 
   getCa(): Promise<Record<string, unknown>> {
@@ -203,6 +227,8 @@ export class JProxyApiClient {
     if (query.q) search.set('q', query.q);
     if (query.rule) search.set('rule', query.rule);
     if (query.ids?.length) search.set('ids', query.ids.join(','));
+    if (query.source === 'imported') search.set('source', 'imported');
+    if (query.unmatched) search.set('unmatched', '1');
     const suffix = search.toString();
     const response = await this.request('GET', `/api/export${suffix ? `?${suffix}` : ''}`);
     if (response.status < 200 || response.status >= 300) {

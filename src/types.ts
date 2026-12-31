@@ -89,6 +89,14 @@ export interface RequestContext {
   isWebSocket?: boolean;
   /** 错误说明（抓包列表展示） */
   error?: string;
+  /** 是否为外部导入的抓包（HAR / JSON） */
+  imported?: boolean;
+  /** 导入来源（文件名） */
+  importSource?: string;
+  /** 导入文件格式 */
+  importFormat?: 'har' | 'json';
+  /** 导入时间（毫秒时间戳） */
+  importedAt?: number;
 }
 
 /** 传给操作符的受限 API，避免操作符直接触碰 socket */
@@ -117,6 +125,7 @@ export type ScriptHandler = (name: string, ctx: RequestContext) => void | Promis
 export interface JProxyPlugin {
   name: string;
   version?: string;
+  description?: string;
   operators?: Operator[];
   scripts?: Record<string, ScriptHandler>;
   /** 供 VSCode/管理界面展示 */

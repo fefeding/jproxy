@@ -35,18 +35,21 @@ curl -sS -H "x-jproxy-token: $TOKEN" "http://127.0.0.1:9981/api/captures?limit=5
 | --- | --- | --- |
 | GET | `/api/status` | 产品版本、抓包数、抓包暂停态、规则数、MITM、端口与实例身份 |
 | GET | `/api/events` | SSE 实时事件（`status` / `captures` / `rules`） |
-| GET | `/api/captures?q=&rule=&limit=` | 抓包摘要列表，`limit` 默认 200、最大 500；`q` 支持关键字过滤，`rule` 按命中规则过滤 |
+| GET | `/api/captures?q=&rule=&limit=&source=&unmatched=` | 抓包摘要列表，`limit` 默认 200、最大 500；`q` 支持关键字过滤，`rule` 按命中规则过滤，`source=imported` 读导入抓包，`unmatched=1` 只看未命中规则的记录；返回含 `ruleFacets` 等 TAB 计数 |
+| POST | `/api/captures/import` | 导入外部抓包：body `{"content": "...", "filename": "x.har"}`，或直接提交 HAR 1.2 / jProxy JSON 文本；导入记录与实时抓包隔离存储 |
 | GET | `/api/captures/:id` | 单条详情：解码后的请求/响应头体、时序、二进制标记与命中规则对象 |
 | GET | `/api/captures/:id/har` | 单条 HAR 1.2 |
-| DELETE | `/api/captures/:id` | 删除单条抓包 |
-| DELETE | `/api/captures` | 清空抓包 |
+| DELETE | `/api/captures/:id` | 删除单条抓包（实时或导入） |
+| DELETE | `/api/captures?source=imported` | 清空抓包；带 `source=imported` 只清空导入记录 |
 | GET / POST | `/api/captures/pause` | 查询暂停态；POST body `{"paused": true\|false}` |
-| GET | `/api/export?q=&rule=&ids=` | 导出 HAR 1.2 附件；`ids` 为逗号分隔的抓包 id，按传入顺序保留 |
+| GET | `/api/export?q=&rule=&ids=&source=&unmatched=` | 导出 HAR 1.2 附件；`ids` 为逗号分隔的抓包 id，按传入顺序保留；支持 `source=imported` |
 | GET / PUT | `/api/rules` | 读取/保存规则；PUT body `{"raw": "...", "values": {...}}`，校验失败返回 422 |
 | POST | `/api/rules/validate` | 校验候选规则文本（不落盘） |
 | POST | `/api/rules/test` | 测试模式匹配；body `{"pattern": "...", "url": "..."}` |
 | GET | `/api/operators` | 内置操作符参考与自定义操作符名 |
-| GET | `/api/plugins` | 已注册插件及其操作符/脚本 |
+| GET | `/api/plugins` | 已加载插件（`description`/`source`/`operators`/`scripts`/`ui`） |
+| GET | `/api/plugins/status` | 插件目录 `dir`、模式 `auto`、`configured` 列表与加载错误 `errors` |
+| POST | `/api/plugins/reload` | 从磁盘重新加载插件并注入当前规则引擎 |
 | GET | `/api/ca` | CA 证书路径、信任状态与安装命令 |
 | GET | `/api/ca/cert` | 下载 CA 证书 |
 | POST | `/api/ca/install` | 安装根证书到系统信任库 |

@@ -54,6 +54,7 @@ import { DEFAULT_PROXY_PORT, PRODUCT_NAME } from './core/constants';
 import { isManagementAuthority } from './core/util';
 import { JProxyApiClient } from './ai/client';
 import { runMcpServer } from './ai/mcp';
+import { addPluginEntry, loadPlugins, reloadPlugins, removePluginEntry, resolvePluginsDir, scaffoldPlugin } from './plugin/loader';
 
 export { getVersion };
 
@@ -587,6 +588,10 @@ async function startOnPort(flags: CliFlags, config: JProxyConfig, port: number):
       `${PRODUCT_NAME} note: proxy and console share one port; --manage-port ${flags.managePort} is ignored`
     );
   }
+  const pluginReport = await loadPlugins();
+  for (const error of pluginReport.report.errors) {
+    console.log(`[${PRODUCT_NAME}] plugin load failed: ${error.source}: ${error.message}`);
+  }
   // 首次启动创建空规则文件与 values，但不写默认模板；已有文件一律只读保留。
   const paths = await resolveRulesPaths({ rulesFile: config.rulesFile, valuesFile: config.valuesFile });
   await initializeRules(paths);
@@ -984,6 +989,88 @@ async function ruleCommand(args: string[]): Promise<void> {
   }
 }
 
+/** 插件管理：安装、脚手架、列表、诊断与热重载 */
+async function pluginCommand(args: string[]): Promise<void> {
+  const [action, ...subArgs] = args;
+  const actions = ['list', 'init', 'add', 'remove', 'path', 'doctor', 'reload'];
+  if (!action || action.startsWith('--') || !actions.includes(action)) {
+    console.log(`usage: jproxy plugin <${actions.join('|')}> [args]`);
+    console.log('  init <name> [--force]     在插件目录生成 .cjs 插件骨架');
+    console.log('  add <file|dir|npm> [--install]  添加到 config.json 的 plugins（npm 包可加 --install 自动安装）');
+    console.log('  remove <name|spec>        从 config.json 的 plugins 移除');
+    console.log('  list | doctor | path      查看已加载插件 / 诊断加载错误 / 打印插件目录');
+    console.log('  reload                    通知运行中的实例重新加载插件');
+    if (action && !action.startsWith('--')) {
+      throw new Error(`unknown plugin subcommand: ${action}`);
+    }
+    return;
+  }
+
+  if (action === 'path') {
+    console.log(await resolvePluginsDir());
+    return;
+  }
+  if (action === 'init') {
+    const name = subArgs.find((arg) => !arg.startsWith('--'));
+    if (!name) throw new Error('plugin init requires a name, e.g. jproxy plugin init my-plugin');
+    const file = await scaffoldPlugin(name, undefined, subArgs.includes('--force'));
+    console.log(`created: ${file}`);
+    console.log('run "jproxy plugin reload" or restart jproxy to activate it');
+    return;
+  }
+  if (action === 'add') {
+    const spec = subArgs.find((arg) => !arg.startsWith('--'));
+    if (!spec) throw new Error('plugin add requires a file path, directory or npm package name');
+    const dir = await resolvePluginsDir();
+    const pathLike = path.isAbsolute(spec) || spec.startsWith('.') || spec.includes('/') || spec.includes('\\');
+    if (subArgs.includes('--install')) {
+      if (pathLike) throw new Error('--install is only for npm package names');
+      await fsp.mkdir(dir, { recursive: true });
+      console.log(`installing ${spec} into ${dir} ...`);
+      await execFileAsync('npm', ['install', '--prefix', dir, spec]);
+    }
+    const entries = await addPluginEntry(spec);
+    console.log(`configured plugins: ${entries.join(', ')}`);
+    console.log('run "jproxy plugin reload" or restart jproxy to activate it');
+    return;
+  }
+  if (action === 'remove') {
+    const spec = subArgs.find((arg) => !arg.startsWith('--'));
+    if (!spec) throw new Error('plugin remove requires a name or configured spec');
+    const entries = await removePluginEntry(spec);
+    console.log(entries.length ? `configured plugins: ${entries.join(', ')}` : 'configured plugins: (auto-discover)');
+    return;
+  }
+  if (action === 'reload') {
+    const result = await new JProxyApiClient().reloadPlugins();
+    const plugins = Array.isArray(result.plugins) ? result.plugins : [];
+    const errors = Array.isArray(result.errors) ? result.errors : [];
+    console.log(`loaded plugins: ${plugins.length}`);
+    for (const item of plugins) console.log(`  - ${String((item as { name?: string }).name || 'unknown')}`);
+    for (const error of errors) console.log(`  ! ${String((error as { source?: string }).source || 'unknown')}: ${String((error as { message?: string }).message || '')}`);
+    return;
+  }
+
+  const { report, plugins } = await loadPlugins();
+  console.log(`plugins dir: ${report.dir}`);
+  console.log(`mode: ${report.auto ? 'auto-discover' : `configured (${report.configured.join(', ') || 'none'})`}`);
+  console.log(`loaded plugins: ${plugins.length}`);
+  for (const plugin of plugins) {
+    const parts = [
+      plugin.operators.length ? plugin.operators.map((name) => `${name}://`).join(' ') : '',
+      plugin.scripts.length ? plugin.scripts.map((name) => `script://${name}`).join(' ') : ''
+    ].filter(Boolean);
+    console.log(`  - ${plugin.name}${plugin.version ? `@${plugin.version}` : ''} (${plugin.source || 'api'})${parts.length ? `: ${parts.join(' | ')}` : ''}`);
+  }
+  if (report.errors.length) {
+    console.log(`errors (${report.errors.length}):`);
+    for (const error of report.errors) console.log(`  ! ${error.source}: ${error.message}`);
+  }
+  if (action === 'doctor') {
+    console.log(report.errors.length ? 'doctor: plugin issues found' : 'doctor: all plugins OK');
+  }
+}
+
 export function optionValue(args: string[], name: string): string | undefined {
   const prefix = `${name}=`;
   const inline = args.find((arg) => arg.startsWith(prefix));
@@ -1071,6 +1158,11 @@ Usage:
   jproxy rule enable|disable <id-or-pattern>
   jproxy rule delete <id-or-pattern>
   jproxy rule edit                  使用 $EDITOR / $VISUAL 编辑规则并校验
+  jproxy plugin init <name>         生成插件骨架（~/.jproxy/plugins/<name>.cjs）
+  jproxy plugin add <spec> [--install]  配置/安装插件，reload 或重启后生效
+  jproxy plugin remove <name>       移除已配置的插件
+  jproxy plugin list | doctor | path | reload
+                                    查看插件、诊断错误、打印目录或热重载
   jproxy captures [--q ...] [--rule ...] [--limit 50] [--json]
                                     查看运行中实例的抓包摘要
   jproxy analyze [--format markdown|json] [--q ...] [--no-redact]
@@ -1105,6 +1197,8 @@ export async function runCLI(argv: string[]): Promise<void> {
       return systemProxy(rest.find((arg) => !arg.startsWith('--')));
     case 'rule':
       return ruleCommand(rest);
+    case 'plugin':
+      return pluginCommand(rest);
     case 'captures':
       return capturesCommand(rest);
     case 'analyze':
